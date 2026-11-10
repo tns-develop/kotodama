@@ -2,6 +2,7 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { getCACertificates, setDefaultCACertificates } from 'node:tls'
 import { app, type App, globalShortcut, session as electronSession } from 'electron'
 import { hasApiKey, loadConfig } from './store'
 import { stopDoubleCtrl } from './global-keys'
@@ -11,6 +12,12 @@ import { closeSession, getCurrentState, isRecording, toggleRecording } from './r
 import { applyDoubleControl, registerHotkey } from './hotkeys'
 import { registerIpcHandlers } from './ipc-handlers'
 import { runMacPermissionOnboarding, startPermissionWatcher } from './permissions'
+
+// メインの ws / fetch は Node 既定 CA のみを見る。社内プロキシ等は system にあるので default と合成する。
+setDefaultCACertificates([
+  ...getCACertificates('default'),
+  ...getCACertificates('system')
+])
 
 process.on('uncaughtException', (err) => console.error('[kotodama] uncaughtException:', err))
 process.on('unhandledRejection', (reason) => console.error('[kotodama] unhandledRejection:', reason))
