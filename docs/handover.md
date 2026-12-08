@@ -30,7 +30,7 @@ rule.md のコード例は **Beta API 時代の記述**が残っている。実�
 | WebSocket 接続 | renderer 直結 or subprotocol | **main で `ws` + `Authorization` ヘッダ**（セキュア構成） |
 | `OpenAI-Beta` ヘッダ | `realtime=v1` を送る例あり | **送らない**（送ると Beta 廃止エラー） |
 | `session.update` | フラット `input_audio_format` 等 | **ネスト `audio.input.format` / `audio.input.transcription`** |
-| `turn_detection` | 言及少 | **`null` + 手動 `input_audio_buffer.commit`** |
+| `turn_detection` | 言及少 | **`null` + 手動 `input_audio_buffer.commit`**。gpt-live-transcribe は turn_detection 非対応（`Turn detection is not supported for this transcription model.`）。区間の区切りはアプリ側の無音検出で commit する |
 | 音声取得 | renderer | renderer（**PCM を IPC で main へ**） |
 | エラー表示 | なし | 端末ログ + 浮遊ピルに `message` 表示 |
 
@@ -159,7 +159,9 @@ npm run dev
 ```
 [kotodama] ready: ... apiKey=set|unset
 [kotodama] connecting: model=..., lang=..., delay=...
-[kotodama] committing: sent N bytes (~Xms of audio)   # 停止時。48000 byte/sec 目安
+[kotodama] committing: sent N bytes (~Xms of audio)   # 停止時に commit したとき。48000 byte/sec 目安
+[kotodama] latency total=742ms audioEnd=+3 commit=+3 stt=+520 llm=+735 (1/3 cut) paste=+742 tier=priority ...
+                                                      # 停止→貼り付けの内訳（T0 からの ms）。commit=skip は区切りの無音中に停止
 [kotodama] session error: ...                         # 失敗時の詳細
 ```
 
@@ -219,6 +221,7 @@ npm run dev
 | 項目 | 実装内容 |
 | --- | --- |
 | **選択検出** | 新規 [`src/main/selection.ts`](../src/main/selection.ts) `captureSelectionIfAny()`。`clipboard.clear()` → Cmd/Ctrl+C 送出（[`keyboard.ts`](../src/main/keyboard.ts) `pressWithModifier()` を `text-injector.ts` と共用）→ 100ms 待ち → `clipboard.readText()`。**「コピー前後の差分」ではなくクリア後に何か入ったかで判定**する（選択内容が偶然クリップボードと同一でも検出できる）。選択なし / 6,000文字超 / 例外はすべて `null` を返し、その経路では元のクリップボード内容へ復元する |
+| **行コピーの除外（2026-12-08）** | VS Code 系エディタ（Cursor なども）は選択なしの Cmd+C で現在行をコピーするため、ディクテーションのつもりが毎回音声編集モードになっていた（latency.jsonl で 7 件すべて `mode=edit`）。コピー結果が空白だけのとき、またはクリップボードの `org.chromium.web-custom-data`（Chromium 系アプリの独自形式の置き場）に VS Code の印 `"isFromEmptySelection":true`（UTF-16LE）があるときは選択なしとして扱う。macOS では Electron の `clipboard.readBuffer` で読めることを確認済み。Windows の形式名 `Chromium Web Custom MIME Data Format` は未確認。JetBrains など、印を残さないエディタの行コピーはまだ区別できない |
 | **書き換え** | 新規 [`src/main/voice-edit.ts`](../src/main/voice-edit.ts) `applyVoiceEdit(original, instruction, apiKey)`。モデルは表記補正と同じ `gpt-5.4-nano`、タイムアウトは翻訳・構造変換を見込んで 8s。指示が「言い直し」の場合は指示内容そのものを新本文として採用するようシステムプロンプトで分岐 |
 | **Chat Completions の共通化** | 新規 [`src/main/chat.ts`](../src/main/chat.ts) `requestChatCompletion()`（fetch + `AbortController` タイムアウト + 失敗時 `null`）。`post-process.ts` の表記補正と `voice-edit.ts` の書き換えが共用し、モデル/プロンプト/タイムアウトだけを各呼び出し側が持つ。ログの判別用に `label` を渡す |
 | **録音側の統合** | [`recording.ts`](../src/main/recording.ts) に `editOriginalText`（非 null＝編集モード）を追加。`onCompleted` で `editOriginalText` があれば `applyVoiceEdit` → `injectText`、なければ従来の `postProcess` → `injectText`。**書き換え失敗時は貼り付けを行わずエラー表示のみ**（選択範囲を壊さない）。`teardownSession` の末尾（`setState` より後）でクリアし、`finalizing`/`error` 表示までは編集モードのラベルを維持する |
@@ -234,6 +237,43 @@ npm run dev
 - **アクセシビリティ権限**: 未許可だと Cmd+C が無反応になり、常に「選択なし」＝通常ディクテーションにフォールバックする（機能が効かないだけで既存動作は壊れない）。
 - 全ての録音開始で 1 回コピーが走るため**通常の音声入力も僅かに遅くなる**。気になる場合は設定で OFF にできる。
 
+### 停止→貼り付けの高速化（2026-12-08 実装済み・実機計測待ち）
+
+目標は**録音停止から Cmd+V 送出まで 1 秒以内（できれば 700ms）**。停止後に残る処理を「最後の一区間の STT 確定 ＋ その区間の補正（締切つき）＋ 貼り付け」だけにした。
+
+| 項目 | 実装内容 |
+| --- | --- |
+| **計測** | 新規 [`latency.ts`](../src/main/latency.ts)。停止時刻 T0 からの相対 ms で `audioEnd / commit / sttDone / llmDone / paste` と区間ごとの補正（ok / cut / failed、適用された service_tier）を記録し、`[kotodama] latency total=...` を 1 行出す。同じ内容を `userData/latency.jsonl` に追記する（配布ビルドでも集計できる） |
+| **区間分割** | 新規 [`vad.ts`](../src/main/vad.ts) `SilenceSegmenter`。main に届く PCM の RMS（約 -40 dBFS 以上を発話）を見て、発話 300ms 以上のあとに無音が 600ms 続いたら [`realtime.ts`](../src/main/realtime.ts) が commit する。区間ごとに `completed` が届く。当初は `server_vad` にしたが gpt-live-transcribe が非対応だったため、`turn_detection: null` のままアプリ側で区切る方式にした。コールバックは `item_id` 付き（`onCommitSent / onCommitted / onDelta / onCompleted / onCommitEmpty`）。`...transcription.failed` は空文字で確定扱い |
+| **区間ごとの補正** | 新規 [`transcript-pipeline.ts`](../src/main/transcript-pipeline.ts)。区間が確定したらすぐ `correctSegment()`（[`post-process.ts`](../src/main/post-process.ts)）を開始する。直前の区間を参考文脈として最大 100 文字渡す。区間は CJK 境界なら空文字、それ以外は半角スペースでつなぐ |
+| **補正の締切** | `CORRECTION_DEADLINE_MS = 800`（T0 から）。締切までに返らない補正は中断し、その区間はルール辞書補正の結果を貼る。音声編集モードは LLM の結果がないと貼れないので締切なし（8s） |
+| **commit の判断** | 250ms 固定待ちを廃止。worker がマイク停止後に `audio:end` を送り、main はそれを受けてすぐ判断する（保険 150ms）。最後の区切り以降に発話（100ms 以上）があるときだけ commit する。区間がまだ無ければ従来どおり全体を commit する。区切りの無音中に停止した場合は commit せず、STT 待ちがほぼゼロになる。音声 100ms 未満で区間もなければ何もせず終了 |
+| **確定待ち** | 送った commit の数を数え、`committed` か `input_audio_buffer_commit_empty`（致命的エラーにしない）が返るまで確定待ちに含める。停止直前に区切りの commit が出た場合もその区間を待つ |
+| **接続の事前確立** | [`chat.ts`](../src/main/chat.ts) を Node の `fetch` から Electron の `net.fetch`（Chromium の通信層、HTTP/2・OS の証明書とプロキシ）に変更。録音開始時と停止時に `session.defaultSession.preconnect()` で api.openai.com への接続を張る |
+| **Priority 処理** | 設定 `llmPriority`（既定 false）。ON で `service_tier: 'priority'` を送る。適用されたかは計測ログの `tier=` で確認する |
+| **貼り付け** | `clipboard.writeText` 後の 60ms 待ちを削除（同期書き込みのため）。nut.js は起動 2 秒後に先読み（[`keyboard.ts`](../src/main/keyboard.ts) `warmUpKeyboard()`） |
+| **オーバーレイ** | `transcript:delta` / `transcript:completed` を `transcript:text`（区間をつないだ全文で置き換え）に統合。以前の `onCompleted` は全体を置き換えるため、区間が複数あると最後の区間しか出なかった |
+| **Esc** | finalizing 中の Esc でも中断できるようにした（補正を中断し、貼り付けない） |
+| **多重起動** | finalizing 中は `startRecording()` を弾く（前のセッションの後始末が新しいセッションを止めるのを防ぐ） |
+| **開始の待ち短縮（2026-12-08）** | 以前は WebSocket の `open` を待ってからマイクを起動していたため、「接続中」の表示が「接続 ＋ マイク起動」の合計になり、その間の発話は録れなかった。`adapter.connect()` の直後に `sendToggle(true)` してマイクを並行して起動し、**最初の PCM が届いた時点で `recording`**（開始音もここ）にする。接続前の音声は [`realtime.ts`](../src/main/realtime.ts) が貯め、`open` 後に session.update → まとめて 1 回の append で送る。接続前に停止された場合の commit は `open` 後に回す（`commitAfterOpen`、`onCommitSent` は頼まれた時点で 1 回だけ数える）。[`WorkerView.tsx`](../src/renderer/src/views/WorkerView.tsx) はマイク起動中に停止が届いたら、起動し終えた時点で止める（`wantedRef`） |
+
+**未確認・要計測**
+
+- 無音検出の閾値（約 -40 dBFS / 発話 300ms / 無音 600ms）が実際のマイク・部屋で適切か。区切りは `[kotodama] segment commit` のログで確認できる
+  - `latency.jsonl` の `vad*` 項目で判断する: `vadAutoCommits`（自動で区切った回数）、`vadNoiseDb` / `vadMedianDb` / `vadSpeechDb`（約 5ms ごとの音量の下位 10% / 中央値 / 上位 10%）、`vadMaxPauseMs`（発話の間の無音の最長）、`vadSpeechPct`（発話と判定した割合）、`vadThresholdDb`（閾値）
+  - `vadNoiseDb` が閾値以上なら、雑音を発話と判定していて区切れない（閾値を上げる）。雑音は閾値より十分低いのに `vadMaxPauseMs` < 600 なら、間を空けずに話している（無音の長さを短くするかは文の途中で切れるリスクと比べて決める）
+  - 2026-12-08 の初回計測（音声編集モード 2 件、約 20 秒の発話）はどちらも `segments=1` で一度も区切れなかった。統計を足す前の記録なので原因は未確定
+  - 2026-12-08 の 2 回目（5 件）は区切れた（`segments` 2〜5）。`vadNoiseDb=-100`（雑音抑制で無音部分はデジタル無音になる）、`vadSpeechDb` -18〜-20、`vadMaxPauseMs` 0.9〜2.9 秒で、閾値 -40 dBFS は余裕がある。区切りの無音中に止めた 3 件は `commitSkipped` で `sttDone` が +2〜+10ms、話している途中で止めた 2 件は +566 / +657ms（delay=medium）
+- 2026-12-08 の 3 回目（行コピーの除外後、ディクテーション 6 件、gpt-6-luna / delay=medium、Priority OFF 3 件・ON 3 件）: **6 件すべて total=804〜805ms で、締切（800ms）で打ち切って貼っていた**。補正 13 回のうち 7 回が打ち切り、3 件は LLM 補正が 1 区間も間に合っていない。補正 1 回の所要は 0.9〜3 秒（録音中に終わった区間でも最長 2977ms）で、停止前後に確定する最後の区間はほぼ毎回打ち切られる。Priority ON の応答は `service_tier: "fast"` が返った（OFF は `default`）。停止後の STT 待ちは 2〜403ms（区切りの無音中に停止）、区切れなかった 1 件は 739ms。次は補正モデルを速いもの（gpt-5.4-nano など）に替えて、締切内に返る割合を見る
+- 2026-12-08 の 4 回目（gpt-5.4-nano、Priority ON、3 件）: 補正 1 回 0.8〜1.5 秒で Luna と大差なく、最後の区間は毎回打ち切り。nano では Priority を送っても `service_tier: "default"` が返った（効いていない）。1 回の補正にかかる時間の大半はモデルの推論より往復と応答開始までの時間とみられる
+- 開始側の計測: `startSelectionMs`（ホットキーから選択検出が終わるまで）、`startMicMs`（最初の PCM が届くまで＝「録音中」になるまで）、`startWsOpenMs`（Realtime の接続が開くまで）。いずれもホットキー押下からの ms
+- `correctionSpans` は補正ごとの `開始..終了 結果`（停止からの相対 ms。負の値は録音中）
+- `mode=edit` の記録には `editChars`（音声編集の対象として取り込んだ文字数）が付く。選択したつもりがないのに edit になっていないかはこれで確認する。音声編集でも応答の `service_tier` を `appliedTier` に残す
+- commit 前の差分と commit 後の `item_id` が一致するか。一致しないと `uncommitted segment(s) ignored` の警告が出て、オーバーレイの表示が二重になる
+- 区間に分けたことで STT の精度（区間の境目の文脈）が落ちないか
+- STT の `delay`（minimal / low / medium）と補正モデル（gpt-6-luna low / gpt-5.4-nano）と Priority の組み合わせごとの p50/p90。結果で既定値を決める
+- 60ms 待ち削除後、VS Code / Chrome / Slack / メモ / ターミナルで古い内容が貼られないか
+
 ### UX
 
 - **delta プレビューの精度**: 現状は delta を連結表示。確定前テキストの扱い（差分更新 vs 全文置換）は API イベント次第で要調整
@@ -243,7 +283,7 @@ npm run dev
 
 ### 技術
 
-- **completed 方式のみ**: 停止時 commit → 一括貼り付け。話しながら逐次貼り付けは未実装
+- **completed 方式のみ**: 区間ごとに確定・補正し、停止後に一括貼り付け。話しながら逐次貼り付けは未実装
 - **WebSocket 再接続**の明示的ポリシー（ネットワーク瞬断）
 - **GA イベント名**: 接尾辞 `endsWith` で吸収中。公式ドキュメントと突合して固定名にしてもよい
 - **Electron 42 / vite 7**: electron-vite 5 は vite 8 非対応。package.json は vite ^7 固定
@@ -284,14 +324,15 @@ const REALTIME_URL = 'wss://api.openai.com/v1/realtime?intent=transcription'
           language: 'ja',  // 任意
           delay: 'minimal' // minimal|low|medium|high|xhigh
         },
-        turn_detection: null
+        turn_detection: null // gpt-live-transcribe は turn_detection 非対応
       }
     }
   }
 }
 
 // 送信: input_audio_buffer.append (base64 PCM16)
-// 停止: input_audio_buffer.commit（100ms 未満はエラー）
+// 区間: アプリ側の無音検出（vad.ts）で input_audio_buffer.commit（→ committed → 区間ごとに completed）
+// 停止: 最後の区切り以降に発話があるときだけ input_audio_buffer.commit（空なら input_audio_buffer_commit_empty）
 // 受信: *input_audio_transcription.delta / *input_audio_transcription.completed
 ```
 

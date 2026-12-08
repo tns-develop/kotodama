@@ -12,6 +12,7 @@ import { closeSession, getCurrentState, isRecording, toggleRecording } from './r
 import { applyDoubleControl, registerHotkey } from './hotkeys'
 import { registerIpcHandlers } from './ipc-handlers'
 import { runMacPermissionOnboarding, startPermissionWatcher } from './permissions'
+import { warmUpKeyboard } from './keyboard'
 
 // メインの ws / fetch は Node 既定 CA のみを見る。社内プロキシ等は system にあるので default と合成する。
 setDefaultCACertificates([
@@ -101,6 +102,8 @@ if (!gotTheLock) {
     const config = loadConfig()
     registerHotkey(config.hotkey)
     applyDoubleControl(config.doubleControl)
+    // 起動直後の処理と競合しないよう少し遅らせて、貼り付け用の nut.js を先読みする
+    setTimeout(warmUpKeyboard, 2000)
     if (app.isPackaged) {
       void runMacPermissionOnboarding()
       startPermissionWatcher(() => applyDoubleControl(loadConfig().doubleControl))

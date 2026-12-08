@@ -3,6 +3,8 @@ import { DEFAULT_CORRECTION_MODEL, DEFAULT_STT_MODEL, MODEL_CATALOG_REV } from '
 export const IPC = {
   // renderer -> main
   audioPcm: 'audio:pcm',
+  /** マイク停止後、最後の PCM の後ろに送る合図。main はこれを受けてすぐ commit する */
+  audioEnd: 'audio:end',
   audioError: 'audio:error',
   rendererReady: 'renderer:ready',
   getConfig: 'config:get',
@@ -20,8 +22,8 @@ export const IPC = {
   // main -> renderer
   recordingToggle: 'recording:toggle',
   recordingState: 'recording:state',
-  transcriptDelta: 'transcript:delta',
-  transcriptCompleted: 'transcript:completed'
+  /** オーバーレイ表示用の全文（区間をつないだもの）。受け取るたびに表示を置き換える */
+  transcriptText: 'transcript:text'
 } as const
 
 export type TranscriptionDelay = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
@@ -53,6 +55,8 @@ export interface AppConfig {
   llmCorrection: boolean
   /** 表記補正・音声編集の Chat Completions モデル */
   correctionModel: string
+  /** 表記補正・音声編集で Priority 処理（service_tier: priority）を使うか。速いが料金増。既定 false */
+  llmPriority: boolean
   /** 既存 STT を新既定へ寄せ済みか。設定UIには出さない */
   modelCatalogRev: number
   /** 修飾キーで録音開始/終了するか（Windows=Alt+Ctrl 1回、他=Control ダブルタップ開始・1回終了 / uiohook） */
@@ -73,6 +77,7 @@ export function getDefaultConfig(platform: KotodamaPlatform): AppConfig {
     hotkey: platform === 'win32' ? '' : 'CommandOrControl+Shift+R',
     llmCorrection: false,
     correctionModel: DEFAULT_CORRECTION_MODEL,
+    llmPriority: false,
     modelCatalogRev: MODEL_CATALOG_REV,
     doubleControl: true,
     soundEnabled: true,
@@ -130,9 +135,9 @@ export interface KotodamaApi {
   platform: KotodamaPlatform
   onToggle(cb: (active: boolean) => void): Unsubscribe
   onState(cb: (payload: RecordingStatePayload) => void): Unsubscribe
-  onDelta(cb: (text: string) => void): Unsubscribe
-  onCompleted(cb: (text: string) => void): Unsubscribe
+  onTranscript(cb: (text: string) => void): Unsubscribe
   sendPcm(buf: ArrayBuffer): void
+  sendAudioEnd(): void
   reportAudioError(message: string): void
   rendererReady(): void
   getConfig(): Promise<AppConfig>

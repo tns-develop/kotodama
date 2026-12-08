@@ -7,6 +7,11 @@ import { playSE } from '../lib/sound'
 export function WorkerView() {
   const micRef = useRef<MicHandle | null>(null)
   const startingRef = useRef(false)
+  /**
+   * main が今マイクを動かしたいか。マイクは接続を待たずに起動するので、起動の途中で
+   * 停止が届くことがある。そのときは起動し終えた時点で止める
+   */
+  const wantedRef = useRef(false)
   const prevStateRef = useRef<RecordingState>('idle')
   const [state, setState] = useState<RecordingState>('idle')
 
@@ -20,15 +25,24 @@ export function WorkerView() {
       setState(p.state)
     })
     const offToggle = window.api.onToggle(async (active) => {
+      wantedRef.current = active
       if (active) {
         if (micRef.current || startingRef.current) return
         startingRef.current = true
         try {
           const cfg = await window.api.getConfig()
           const mic = await startMic(
-            (buf) => window.api.sendPcm(buf),
+            // 停止後（audio:end の後）に PCM を送らない
+            (buf) => {
+              if (wantedRef.current) window.api.sendPcm(buf)
+            },
             cfg.microphoneDeviceId || undefined
           )
+          if (!wantedRef.current) {
+            // 起動している間に停止された（停止時の audio:end は送信済み）
+            mic.stop()
+            return
+          }
           micRef.current = mic
           if (mic.usedFallback) {
             // 設定クリア失敗は録音継続を妨げない（次回もフォールバックで動作する）
@@ -48,6 +62,8 @@ export function WorkerView() {
       } else {
         micRef.current?.stop()
         micRef.current = null
+        // PCM と同じ経路で送るので、main には最後の PCM の後に届く（main はこれを合図に commit する）
+        window.api.sendAudioEnd()
       }
     })
     window.api.rendererReady()

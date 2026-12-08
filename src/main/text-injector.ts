@@ -14,9 +14,7 @@ import { pressWithModifier } from './keyboard'
 export async function injectText(text: string): Promise<void> {
   if (!text) return
 
+  // writeText は同期でペーストボードへ書き込むため、反映待ちは入れずにすぐ貼り付ける
   clipboard.writeText(text)
-  // クリップボード反映を待つ
-  await new Promise((resolve) => setTimeout(resolve, 60))
-
   await pressWithModifier('V')
 }

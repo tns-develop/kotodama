@@ -1,7 +1,7 @@
 /**
  * 音声編集モード（選択テキストを音声指示で書き換える）の LLM 呼び出し。
  */
-import { requestChatCompletion } from './chat'
+import { ChatCompletionResult, requestChatCompletion } from './chat'
 
 /** 翻訳・構造変換は表記補正より生成量が多いため長めに取る */
 const VOICE_EDIT_TIMEOUT_MS = 8000
@@ -20,20 +20,24 @@ const SYSTEM_PROMPT = `あなたは「選択されたテキスト」を「音声
 
 /**
  * 選択テキストを音声指示に従って書き換える。失敗時は null。
+ * 計測ログに実際の処理区分（Priority が効いたか）を残せるよう、応答の service_tier も返す。
  * 呼び出し側は貼り付けを中止する（選択範囲を壊さないため、元テキストの貼り直しはしない）。
  */
 export async function applyVoiceEdit(
   original: string,
   instruction: string,
   apiKey: string,
-  model: string
-): Promise<string | null> {
-  return requestChatCompletion({
+  model: string,
+  priority: boolean
+): Promise<ChatCompletionResult | null> {
+  const result = await requestChatCompletion({
     model,
     systemPrompt: SYSTEM_PROMPT,
     userContent: `【元のテキスト】\n${original}\n\n【音声指示】\n${instruction}`,
     apiKey,
     timeoutMs: VOICE_EDIT_TIMEOUT_MS,
-    label: 'voice edit'
+    label: 'voice edit',
+    priority
   })
+  return result
 }

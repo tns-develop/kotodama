@@ -145,6 +145,7 @@ export function SettingsView() {
         hotkey: config.hotkey.trim(),
         llmCorrection: config.llmCorrection,
         correctionModel: config.correctionModel,
+        llmPriority: config.llmPriority,
         doubleControl: config.doubleControl,
         soundEnabled: config.soundEnabled,
         microphoneDeviceId: config.microphoneDeviceId,
@@ -264,6 +265,20 @@ export function SettingsView() {
         />
         <span>漢字変換をLLMで文脈補正する（追加課金あり）</span>
       </label>
+
+      <div className="field">
+        <label className="field--row">
+          <input
+            type="checkbox"
+            checked={config.llmPriority}
+            onChange={(e) => update('llmPriority', e.target.checked)}
+          />
+          <span>LLM の Priority 処理を使う（応答が速くなる / 料金が上がる）</span>
+        </label>
+        <small>
+          文脈補正と音声編集に適用されます。補正は停止から約0.8秒で打ち切り、間に合わなかった部分は補正なしで貼り付けます。
+        </small>
+      </div>
 
       <div className="field">
         <label className="field--row">

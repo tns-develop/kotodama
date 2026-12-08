@@ -1,10 +1,18 @@
 import WebSocket from 'ws'
 import { AppConfig } from '@shared/ipc'
 import { sttLanguageFields } from '@shared/models'
+import { SilenceSegmenter, VadStats } from './vad'
 
 export interface SttCallbacks {
-  onDelta: (text: string) => void
-  onCompleted: (text: string) => void
+  /** commit を送った（無音検出による区切り・停止時の commit の両方）。応答の committed を待つ数に加える */
+  onCommitSent: () => void
+  /** 音声バッファが 1 区間として確定した */
+  onCommitted: (itemId: string) => void
+  onDelta: (itemId: string, text: string) => void
+  /** 区間の文字起こしが確定した。文字起こしに失敗した区間は空文字で届く */
+  onCompleted: (itemId: string, text: string) => void
+  /** commit が空振りした（音声が短すぎる） */
+  onCommitEmpty: () => void
   onError: (message: string) => void
   onOpen?: () => void
   onClose?: () => void
@@ -18,6 +26,10 @@ export interface SttSession {
   /** セッションを閉じる */
   close(): void
   readonly isOpen: boolean
+  /** 最後の commit 以降に発話が始まっているか（停止時に commit が必要かの判定用） */
+  readonly hasUncommittedSpeech: boolean
+  /** 無音検出の統計（閾値調整用） */
+  vadStats(): VadStats
 }
 
 /**
@@ -30,6 +42,9 @@ export interface SttAdapter {
 }
 
 const REALTIME_URL = 'wss://api.openai.com/v1/realtime?intent=transcription'
+
+/** 空の音声バッファを commit したときのエラーコード */
+const COMMIT_EMPTY_CODE = 'input_audio_buffer_commit_empty'
 
 /**
  * OpenAI Realtime API のストリーミング文字起こし。
@@ -47,17 +62,44 @@ export class GptRealtimeWhisperAdapter implements SttAdapter {
       }
     })
 
-    // 接続確立前に届いた音声は貯めておき、open 後にまとめて送る
-    const pending: string[] = []
+    // マイクは接続を待たずに起動する。接続確立前に届いた音声は貯めておき、open 後にまとめて送る
+    const pending: Buffer[] = []
     let opened = false
+    /** 接続前に停止された（commit を頼まれた）。open 後、貯めた音声を送ってから commit する */
+    let commitAfterOpen = false
+    // 区間の区切りはアプリ側で判断する（vad.ts）。区間ごとに文字起こしが確定するので、
+    // 録音中に確定と補正を進められ、停止後に残るのは最後の区間だけになる
+    const segmenter = new SilenceSegmenter()
 
     const sendJson = (payload: unknown): void => {
       if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload))
     }
 
+    const sendCommit = (): void => {
+      segmenter.reset()
+      sendJson({ type: 'input_audio_buffer.commit' })
+    }
+
+    /**
+     * 入力バッファを commit する。接続中なら open 後に回す（短い発話だけで停止しても取りこぼさない）。
+     * 閉じた後は何もしない（応答が来ないものを待たせない）
+     */
+    const commitBuffer = (): void => {
+      if (ws.readyState === WebSocket.CONNECTING) {
+        if (commitAfterOpen) return
+        commitAfterOpen = true
+        cb.onCommitSent()
+        return
+      }
+      if (ws.readyState !== WebSocket.OPEN) return
+      sendCommit()
+      cb.onCommitSent()
+    }
+
     ws.on('open', () => {
       opened = true
       // 現行GA仕様: audio.input.* にネスト。turn_detection=null で手動 commit。
+      // gpt-live-transcribe は turn_detection を受け付けないので、区間の区切りもアプリ側で commit する。
       sendJson({
         type: 'session.update',
         session: {
@@ -75,26 +117,50 @@ export class GptRealtimeWhisperAdapter implements SttAdapter {
           }
         }
       })
-      for (const audio of pending.splice(0)) {
-        sendJson({ type: 'input_audio_buffer.append', audio })
+      if (pending.length) {
+        sendJson({ type: 'input_audio_buffer.append', audio: Buffer.concat(pending.splice(0)).toString('base64') })
+      }
+      if (commitAfterOpen) {
+        commitAfterOpen = false
+        console.log('[kotodama] committing audio recorded before the connection opened')
+        sendCommit()
       }
       cb.onOpen?.()
     })
 
     ws.on('message', (raw: WebSocket.RawData) => {
-      let evt: { type?: string; delta?: string; transcript?: string; error?: { message?: string } }
+      let evt: {
+        type?: string
+        item_id?: string
+        delta?: string
+        transcript?: string
+        error?: { message?: string; code?: string }
+      }
       try {
         evt = JSON.parse(raw.toString())
       } catch {
         return
       }
       const type = evt.type ?? ''
-      if (type.endsWith('input_audio_transcription.delta')) {
-        if (evt.delta) cb.onDelta(evt.delta)
+      const itemId = evt.item_id ?? ''
+      if (type === 'input_audio_buffer.committed') {
+        cb.onCommitted(itemId)
+      } else if (type.endsWith('input_audio_transcription.delta')) {
+        if (evt.delta) cb.onDelta(itemId, evt.delta)
       } else if (type.endsWith('input_audio_transcription.completed')) {
-        cb.onCompleted(evt.transcript ?? '')
+        cb.onCompleted(itemId, evt.transcript ?? '')
+      } else if (type.endsWith('input_audio_transcription.failed')) {
+        // 失敗した区間を待ち続けないよう、空文字で確定扱いにする
+        console.error('[kotodama] transcription failed:', evt.error?.message ?? '(詳細不明)')
+        cb.onCompleted(itemId, '')
       } else if (type === 'error') {
-        cb.onError(evt.error?.message ?? 'Realtime API error')
+        const message = evt.error?.message ?? 'Realtime API error'
+        // 空 commit は「確定する音声がなかった」だけなので致命的エラーにしない
+        if (evt.error?.code === COMMIT_EMPTY_CODE || /buffer too small/i.test(message)) {
+          cb.onCommitEmpty()
+          return
+        }
+        cb.onError(message)
       }
     })
 
@@ -130,19 +196,31 @@ export class GptRealtimeWhisperAdapter implements SttAdapter {
       get isOpen() {
         return ws.readyState === WebSocket.OPEN
       },
+      get hasUncommittedSpeech() {
+        return segmenter.hasSpeech
+      },
+      vadStats() {
+        return segmenter.stats()
+      },
       appendAudio(pcm) {
         const buf = Buffer.isBuffer(pcm)
           ? pcm
           : Buffer.from(pcm instanceof Uint8Array ? pcm : new Uint8Array(pcm))
-        const audio = buf.toString('base64')
+        const segmentEnded = segmenter.push(buf)
         if (!opened) {
-          pending.push(audio)
+          // 呼び出し側がバッファを使い回しても壊れないよう複製して貯める
+          pending.push(Buffer.from(buf))
           return
         }
-        sendJson({ type: 'input_audio_buffer.append', audio })
+        sendJson({ type: 'input_audio_buffer.append', audio: buf.toString('base64') })
+        if (segmentEnded) {
+          console.log(`[kotodama] segment commit: speech ~${segmenter.speechDurationMs}ms`)
+          segmenter.countAutoCommit()
+          commitBuffer()
+        }
       },
       commit() {
-        sendJson({ type: 'input_audio_buffer.commit' })
+        commitBuffer()
       },
       close() {
         try {

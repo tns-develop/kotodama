@@ -1,0 +1,247 @@
+/**
+ * 1 回の録音セッションの文字起こし区間を管理する。
+ *
+ * 無音で区切られた区間ごとに文字起こしが確定するので（vad.ts）、確定した区間から
+ * すぐ LLM 補正を始める（録音中に補正が進む）。停止後は finalize() で締切まで補正を待ち、
+ * 間に合わなかった区間はルール辞書補正の結果で埋めて連結する。
+ */
+import { performance } from 'node:perf_hooks'
+import { AppConfig } from '@shared/ipc'
+import { applyRuleDictionary, correctSegment } from './post-process'
+import { LatencyTrace } from './latency'
+
+type CorrectionEnd = (outcome: 'ok' | 'cut' | 'failed', serviceTier?: string) => void
+
+interface Segment {
+  itemId: string
+  /** 確定前に届いた差分（オーバーレイ表示用） */
+  deltas: string
+  /** 音声バッファとして commit 済みか。commit 済みの区間だけ確定を待つ */
+  committed: boolean
+  /** 確定テキスト。null は未確定 */
+  raw: string | null
+  /** ルール辞書補正後のテキスト（LLM 補正が間に合わないときに使う） */
+  ruled: string
+  /** LLM 補正の結果。null は未完了または失敗 */
+  corrected: string | null
+  controller: AbortController | null
+  correction: Promise<void> | null
+  endCorrection: CorrectionEnd | null
+}
+
+export interface PipelineOptions {
+  config: AppConfig
+  apiKey: string
+  /** 区間ごとに LLM 補正をかけるか（ディクテーションかつ LLM 補正 ON のとき） */
+  correct: boolean
+  trace: LatencyTrace
+  /** オーバーレイに出す全文が変わったときに呼ばれる */
+  onDisplayText: (text: string) => void
+}
+
+/** 日本語・中国語の文字と全角記号。境界がこれならスペースを入れずにつなぐ */
+const CJK_OR_FULLWIDTH = /[　-〿぀-ヿ㐀-鿿豈-﫿＀-￯]/
+
+/** 区間をつなぐ。境界が CJK 文字・全角記号なら空文字、それ以外は半角スペース。 */
+export function joinSegments(parts: string[]): string {
+  let out = ''
+  for (const part of parts) {
+    const text = part.trim()
+    if (!text) continue
+    if (!out) {
+      out = text
+      continue
+    }
+    const needsSpace = !CJK_OR_FULLWIDTH.test(out.slice(-1)) && !CJK_OR_FULLWIDTH.test(text[0])
+    out += needsSpace ? ` ${text}` : text
+  }
+  return out
+}
+
+export class TranscriptPipeline {
+  private readonly segments: Segment[] = []
+  private readonly byId = new Map<string, Segment>()
+  /** 送ったが committed / 空振りの応答がまだ来ていない commit の数 */
+  private pendingCommits = 0
+  private waiters: Array<() => void> = []
+  private aborted = false
+
+  constructor(private readonly opts: PipelineOptions) {}
+
+  get isAborted(): boolean {
+    return this.aborted
+  }
+
+  get segmentCount(): number {
+    return this.segments.length
+  }
+
+  /** commit を送った。応答（committed か空振り）が来るまで確定待ちに含める */
+  onCommitSent(): void {
+    if (this.aborted) return
+    this.pendingCommits++
+  }
+
+  onCommitted(itemId: string): void {
+    if (this.aborted) return
+    this.ensure(itemId).committed = true
+    this.pendingCommits = Math.max(0, this.pendingCommits - 1)
+    this.notify()
+  }
+
+  onCommitEmpty(): void {
+    if (this.aborted) return
+    this.pendingCommits = Math.max(0, this.pendingCommits - 1)
+    this.notify()
+  }
+
+  onDelta(itemId: string, delta: string): void {
+    if (this.aborted) return
+    const seg = this.ensure(itemId)
+    seg.deltas += delta
+    this.emitDisplay()
+  }
+
+  onCompleted(itemId: string, text: string): void {
+    if (this.aborted) return
+    const seg = this.ensure(itemId)
+    seg.committed = true
+    seg.raw = text
+    seg.ruled = applyRuleDictionary(text)
+    if (this.opts.correct && seg.ruled.trim()) this.startCorrection(seg)
+    this.emitDisplay()
+    this.notify()
+  }
+
+  /** commit 済みの区間がすべて確定し、commit の応答待ちもなくなったら resolve する */
+  whenAllCompleted(): Promise<void> {
+    if (this.isSettled()) return Promise.resolve()
+    return new Promise((resolve) => this.waiters.push(resolve))
+  }
+
+  /** 確定テキストを連結したもの（音声編集の指示文に使う） */
+  rawText(): string {
+    return joinSegments(this.segments.map((s) => s.raw ?? ''))
+  }
+
+  /**
+   * 締切（performance.now 基準の絶対時刻）まで補正を待ち、貼り付けるテキストを返す。
+   * 締切までに返らなかった補正は中断し、その区間はルール辞書補正の結果を使う。
+   */
+  async finalize(deadlineAt: number): Promise<string> {
+    const strays = this.segments.filter((s) => !s.committed && s.raw === null)
+    if (strays.length) {
+      // commit 前の差分と commit 後の item_id が一致しない場合にここへ来る（表示が二重になる）
+      console.warn(`[kotodama] ${strays.length} uncommitted segment(s) ignored at finalize`)
+    }
+
+    const outstanding = this.segments
+      .filter((s) => s.correction && s.corrected === null)
+      .map((s) => s.correction as Promise<void>)
+    const remaining = deadlineAt - performance.now()
+    if (outstanding.length && remaining > 0) {
+      let timer: ReturnType<typeof setTimeout> | null = null
+      await Promise.race([
+        Promise.all(outstanding),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, remaining)
+        })
+      ])
+      if (timer) clearTimeout(timer)
+    }
+
+    let anyCorrection = false
+    for (const seg of this.segments) {
+      if (!seg.correction) continue
+      anyCorrection = true
+      if (seg.corrected === null) {
+        // 計測の記録を先に確定させてから中断する（中断の後処理は貼り付けより後に走りうる）
+        seg.endCorrection?.('cut')
+        seg.controller?.abort()
+      }
+    }
+    if (anyCorrection) this.opts.trace.mark('llmDone')
+
+    return joinSegments(
+      this.segments.filter((s) => s.raw !== null).map((s) => s.corrected ?? s.ruled)
+    )
+  }
+
+  /** セッション終了・キャンセル時。実行中の補正を中断し、以降のイベントを無視する */
+  abort(): void {
+    if (this.aborted) return
+    this.aborted = true
+    for (const seg of this.segments) seg.controller?.abort()
+    this.flushWaiters()
+  }
+
+  private ensure(itemId: string): Segment {
+    let seg = this.byId.get(itemId)
+    if (!seg) {
+      seg = {
+        itemId,
+        deltas: '',
+        committed: false,
+        raw: null,
+        ruled: '',
+        corrected: null,
+        controller: null,
+        correction: null,
+        endCorrection: null
+      }
+      this.byId.set(itemId, seg)
+      this.segments.push(seg)
+    }
+    return seg
+  }
+
+  private startCorrection(seg: Segment): void {
+    const { config, apiKey, trace } = this.opts
+    const controller = new AbortController()
+    const end = trace.startCorrection()
+    seg.controller = controller
+    seg.endCorrection = end
+    seg.correction = correctSegment(seg.ruled, this.contextBefore(seg), config, apiKey, controller.signal)
+      .then((result) => {
+        if (result && !controller.signal.aborted) {
+          seg.corrected = result.content
+          end('ok', result.serviceTier)
+        } else {
+          end(controller.signal.aborted ? 'cut' : 'failed')
+        }
+      })
+      .catch(() => end('failed'))
+  }
+
+  /** 直前の確定済み区間のテキスト（補正の参考文脈） */
+  private contextBefore(seg: Segment): string {
+    const index = this.segments.indexOf(seg)
+    for (let i = index - 1; i >= 0; i--) {
+      const prev = this.segments[i]
+      if (prev.raw !== null && prev.raw.trim()) return prev.corrected ?? prev.ruled
+    }
+    return ''
+  }
+
+  private displayText(): string {
+    return joinSegments(this.segments.map((s) => s.raw ?? s.deltas))
+  }
+
+  private emitDisplay(): void {
+    this.opts.onDisplayText(this.displayText())
+  }
+
+  private isSettled(): boolean {
+    return this.pendingCommits === 0 && this.segments.every((s) => !s.committed || s.raw !== null)
+  }
+
+  private notify(): void {
+    if (this.isSettled()) this.flushWaiters()
+  }
+
+  private flushWaiters(): void {
+    const waiters = this.waiters
+    this.waiters = []
+    for (const resolve of waiters) resolve()
+  }
+}

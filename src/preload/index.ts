@@ -25,9 +25,9 @@ const api: KotodamaApi = {
   onToggle: (cb) =>
     listen<ToggleRecordingPayload>(IPC.recordingToggle, (payload) => cb(payload.active)),
   onState: (cb) => listen<RecordingStatePayload>(IPC.recordingState, (payload) => cb(payload)),
-  onDelta: (cb) => listen<string>(IPC.transcriptDelta, (text) => cb(text)),
-  onCompleted: (cb) => listen<string>(IPC.transcriptCompleted, (text) => cb(text)),
+  onTranscript: (cb) => listen<string>(IPC.transcriptText, (text) => cb(text)),
   sendPcm: (buf) => ipcRenderer.send(IPC.audioPcm, buf),
+  sendAudioEnd: () => ipcRenderer.send(IPC.audioEnd),
   reportAudioError: (message) => ipcRenderer.send(IPC.audioError, message),
   rendererReady: () => ipcRenderer.send(IPC.rendererReady),
   getConfig: () => ipcRenderer.invoke(IPC.getConfig) as Promise<AppConfig>,

@@ -15,7 +15,7 @@ const EDIT_STATE_LABELS: Partial<Record<RecordingState, string>> = {
   finalizing: '編集を反映中…'
 }
 
-/** 録音状態の浮遊ピル。delta を逐次表示する。 */
+/** 録音状態の浮遊ピル。聞き取り中のテキストを逐次表示する。 */
 export function OverlayView() {
   const [state, setState] = useState<RecordingState>('idle')
   const [mode, setMode] = useState<RecordingMode>('dictate')
@@ -31,13 +31,12 @@ export function OverlayView() {
       if (p.state === 'recording' || p.state === 'connecting') setPartial('')
       setErrorMessage(p.state === 'error' ? (p.message ?? '') : '')
     })
-    const offDelta = window.api.onDelta((text) => setPartial((prev) => prev + text))
-    const offCompleted = window.api.onCompleted((text) => setPartial(text))
+    // main が区間をつないだ全文を送ってくるので、受け取るたびに置き換える
+    const offTranscript = window.api.onTranscript((text) => setPartial(text))
     window.api.rendererReady()
     return () => {
       offState()
-      offDelta()
-      offCompleted()
+      offTranscript()
     }
   }, [])
 

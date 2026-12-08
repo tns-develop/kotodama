@@ -3,11 +3,14 @@
  * 状態（recording / currentState / sttSession）をこのモジュールが所有する。
  */
 import { globalShortcut } from 'electron'
-import { IPC, LongRecordingAction, RecordingState, RecordingStatePayload } from '@shared/ipc'
+import { performance } from 'node:perf_hooks'
+import { AppConfig, IPC, LongRecordingAction, RecordingState, RecordingStatePayload } from '@shared/ipc'
 import { loadApiKey, loadConfig } from './store'
 import { createSttAdapter, SttSession } from './realtime'
 import { injectText } from './text-injector'
-import { postProcess } from './post-process'
+import { TranscriptPipeline } from './transcript-pipeline'
+import { LatencyTrace } from './latency'
+import { preconnectChat } from './chat'
 import { captureSelectionIfAny } from './selection'
 import { applyVoiceEdit } from './voice-edit'
 import { setCtrlKeyMode } from './global-keys'
@@ -24,6 +27,27 @@ let appendedBytes = 0
 let editOriginalText: string | null = null
 /** startRecording の前処理中フラグ。選択検出の待ち時間中の多重起動を防ぐ */
 let starting = false
+/** このセッションの区間管理と計測。teardown で破棄する */
+let pipeline: TranscriptPipeline | null = null
+let trace: LatencyTrace | null = null
+/** 停止後、renderer から audio:end が届いたら実行する後半処理 */
+let pendingAudioEnd: (() => Promise<void>) | null = null
+let audioEndTimer: ReturnType<typeof setTimeout> | null = null
+/** 録音中のセッションの後半処理。stopRecording で pendingAudioEnd へ移す */
+let sessionFinisher: (() => Promise<void>) | null = null
+/** このセッションで最初の PCM が届いたときの処理（マイクが動き出した＝話してよい合図） */
+let firstPcmHandler: (() => void) | null = null
+
+/** 24kHz / 16bit / mono の 1 秒あたりのバイト数 */
+const PCM_BYTES_PER_SEC = 48000
+/** API が commit を受け付ける最短の音声（100ms） */
+const MIN_COMMIT_BYTES = PCM_BYTES_PER_SEC / 10
+/** audio:end が届かないときの保険。通常は数 ms で届く */
+const AUDIO_END_FALLBACK_MS = 150
+/** 停止から貼り付けまでの LLM 補正の締切。間に合わない区間はルール辞書補正だけで貼る */
+const CORRECTION_DEADLINE_MS = 800
+/** 停止後に STT の確定が来ないときの保険 */
+const FINALIZE_TIMEOUT_MS = 8000
 
 /** オーバーレイに出す選択テキストの表示上限 */
 const SELECTION_PREVIEW_LENGTH = 24
@@ -49,6 +73,11 @@ export function appendAudio(chunk: ArrayBuffer): void {
   if (!sttSession) return
   appendedBytes += chunk.byteLength
   sttSession.appendAudio(chunk)
+  if (firstPcmHandler) {
+    const handler = firstPcmHandler
+    firstPcmHandler = null
+    handler()
+  }
 }
 
 /** 選択テキストを1行に畳んで先頭だけ返す（オーバーレイのチップ表示用）。 */
@@ -147,6 +176,17 @@ function teardownSession(finalState: RecordingState, message?: string): void {
   clearLongRecordingTimers()
   globalShortcut.unregister('Escape')
   clearFinalizeTimer()
+  pendingAudioEnd = null
+  sessionFinisher = null
+  firstPcmHandler = null
+  if (audioEndTimer) {
+    clearTimeout(audioEndTimer)
+    audioEndTimer = null
+  }
+  // 実行中の補正を中断し、停止処理の続き（finishSession）に貼り付けをさせない
+  pipeline?.abort()
+  pipeline = null
+  trace = null
   recording = false
   sttSession?.close()
   sttSession = null
@@ -167,9 +207,13 @@ function teardownSession(finalState: RecordingState, message?: string): void {
 }
 
 async function startRecording(): Promise<void> {
-  // 選択検出の待ち時間中は recording が false のままなので、多重起動をここで弾く
-  if (recording || starting) return
+  // 選択検出の待ち時間中は recording が false のままなので、多重起動をここで弾く。
+  // finalizing 中に始めると、前のセッションの後始末が新しいセッションを止めてしまう
+  if (recording || starting || currentState === 'finalizing') return
   starting = true
+  // 開始の各段階（選択検出・マイク起動・接続）にかかった時間を計測ログに残す
+  const startupAt = performance.now()
+  const sinceStart = (): number => Math.round(performance.now() - startupAt)
 
   const apiKey = loadApiKey()
   if (!apiKey) {
@@ -211,47 +255,68 @@ async function startRecording(): Promise<void> {
   // teardown で editOriginalText がクリアされても書き換えを完了できるよう、
   // config/apiKey と同様にこのセッションの値をローカルへ固定する
   const editOriginal = editOriginalText
+  // ディクテーションの補正は区間ごとに録音中から進める。音声編集は指示文全体が要るので停止後
+  const correct = !editOriginal && config.llmCorrection
+  const usesLlm = correct || !!editOriginal
+
+  const sessionTrace = new LatencyTrace()
+  sessionTrace.setMeta({
+    startSelectionMs: sinceStart(),
+    mode: editOriginal ? 'edit' : 'dictate',
+    // 音声編集モードに入った理由の確認用（選択したつもりがないのに edit になっていないか）
+    editChars: editOriginal ? editOriginal.length : undefined,
+    stt: config.model,
+    delay: config.delay,
+    model: usesLlm ? config.correctionModel : undefined,
+    priority: usesLlm ? config.llmPriority : undefined
+  })
+  const sessionPipeline = new TranscriptPipeline({
+    config,
+    apiKey,
+    correct,
+    trace: sessionTrace,
+    onDisplayText: (text) => broadcast(IPC.transcriptText, text)
+  })
+  trace = sessionTrace
+  pipeline = sessionPipeline
 
   const adapter = createSttAdapter(config.model)
-  sttSession = adapter.connect(apiKey, config, {
+  const session = adapter.connect(apiKey, config, {
     onOpen: () => {
-      setState('recording')
-      sendToggle(true)
-      startLongRecordingWatch()
+      // 録音状態への切り替えとマイク起動は接続を待たない（下の firstPcmHandler / sendToggle）。
+      // ここでは貯めていた音声が送られ始めるだけ
+      sessionTrace.setMeta({ startWsOpenMs: sinceStart() })
+      // 最初の区間の補正が TLS 接続待ちにならないよう先に張っておく
+      if (usesLlm) preconnectChat()
     },
-    onDelta: (text) => broadcast(IPC.transcriptDelta, text),
-    onCompleted: async (text) => {
-      // completed が来た時点で保険タイマーは役目を終える。後処理（LLM は最大 8s）中に
-      // 発火すると、遅れて再開したこの処理が次のセッションを teardown してしまう
-      clearFinalizeTimer()
-      broadcast(IPC.transcriptCompleted, text)
-      if (text.trim()) {
-        try {
-          if (editOriginal) {
-            // 失敗時は貼り付けない（選択範囲を壊さない）
-            const edited = await applyVoiceEdit(editOriginal, text, apiKey, config.correctionModel)
-            if (!edited) {
-              teardownSession('error', 'テキストの編集に失敗しました')
-              return
-            }
-            await injectText(edited)
-          } else {
-            const finalText = await postProcess(text, config, apiKey)
-            await injectText(finalText)
-          }
-        } catch (err) {
-          teardownSession('error', err instanceof Error ? err.message : '貼り付けに失敗しました')
-          return
-        }
-      }
-      teardownSession('idle')
-    },
+    // コールバックはこのセッションの pipeline に固定する（閉じかけの接続から届く遅れイベントが
+    // 次のセッションへ混ざらないように）
+    onCommitSent: () => sessionPipeline.onCommitSent(),
+    onCommitted: (itemId) => sessionPipeline.onCommitted(itemId),
+    onDelta: (itemId, text) => sessionPipeline.onDelta(itemId, text),
+    onCompleted: (itemId, text) => sessionPipeline.onCompleted(itemId, text),
+    onCommitEmpty: () => sessionPipeline.onCommitEmpty(),
     onError: (message) => teardownSession('error', message),
     onClose: () => {
       // 正常終了時は recording=false 済み。録音中の予期しない切断のみ後始末する。
       if (recording) teardownSession('error', '接続が切断されました')
     }
   })
+  sttSession = session
+
+  // マイクは接続と並行して起動する。音声が届き始めた時点で「録音中」にする（開始音もここで鳴る）。
+  // 接続が開くまでの音声は realtime.ts が貯めて、open 後にまとめて送る
+  firstPcmHandler = () => {
+    sessionTrace.setMeta({ startMicMs: sinceStart() })
+    if (!recording) return
+    setState('recording')
+    startLongRecordingWatch()
+  }
+  sendToggle(true)
+
+  // 停止後の後半（commit → 確定待ち → 補正 → 貼り付け）はこのセッションの値で実行する
+  sessionFinisher = () =>
+    finishSession(session, sessionPipeline, sessionTrace, editOriginal, config, apiKey, usesLlm)
 }
 
 async function stopRecording(): Promise<void> {
@@ -259,18 +324,125 @@ async function stopRecording(): Promise<void> {
   clearLongRecordingTimers()
   // recording を先に false にして onClose の二重後始末を防ぐ
   recording = false
+  trace?.markStop()
   setState('finalizing')
+  // worker はマイクを止めた後に audio:end を返す。届いたら（または保険タイマーで）後半へ進む
   sendToggle(false)
+  pendingAudioEnd = sessionFinisher
+  sessionFinisher = null
+  audioEndTimer = setTimeout(() => {
+    console.warn('[kotodama] audio:end not received, committing anyway')
+    onAudioEnd()
+  }, AUDIO_END_FALLBACK_MS)
 
-  // 最後の PCM が届いてから commit（短すぎると弾かれるため 250ms 待つ）
-  setTimeout(() => {
-    const ms = Math.round((appendedBytes / 48000) * 1000)
+  // completed が来ない場合のタイムアウト保険（確定がそろった時点で止める）
+  finalizeTimer = setTimeout(() => teardownSession('idle'), FINALIZE_TIMEOUT_MS)
+}
+
+/** renderer がマイクを止め、最後の PCM を送り終えた合図。停止処理中なら後半へ進む。 */
+export function onAudioEnd(): void {
+  const run = pendingAudioEnd
+  if (!run) return
+  pendingAudioEnd = null
+  if (audioEndTimer) {
+    clearTimeout(audioEndTimer)
+    audioEndTimer = null
+  }
+  void run()
+}
+
+/**
+ * 停止後の後半。必要なときだけ commit し、全区間の確定を待って貼り付ける。
+ * teardown（キャンセル・エラー・タイムアウト）されたら pipeline.isAborted で気づいて何もしない。
+ */
+async function finishSession(
+  session: SttSession,
+  sessionPipeline: TranscriptPipeline,
+  sessionTrace: LatencyTrace,
+  editOriginal: string | null,
+  config: AppConfig,
+  apiKey: string,
+  usesLlm: boolean
+): Promise<void> {
+  sessionTrace.mark('audioEnd')
+  sessionTrace.setMeta({ audio: `${(appendedBytes / PCM_BYTES_PER_SEC).toFixed(1)}s` })
+  if (usesLlm) preconnectChat()
+
+  // 区切りの無音中に停止した場合、その区間は commit 済みなので commit しない（STT 待ちがなくなる）
+  const hasAudio = appendedBytes >= MIN_COMMIT_BYTES
+  // 区間がまだ無いときは、発話を検出できていなくても従来どおり全体を commit する（小声の取りこぼし防止）
+  const needCommit =
+    session.hasUncommittedSpeech || (sessionPipeline.segmentCount === 0 && hasAudio)
+  if (needCommit) {
+    const ms = Math.round((appendedBytes / PCM_BYTES_PER_SEC) * 1000)
     console.log(`[kotodama] committing: sent ${appendedBytes} bytes (~${ms}ms of audio)`)
-    sttSession?.commit()
-  }, 250)
+    session.commit()
+    sessionTrace.mark('commit')
+  } else {
+    sessionTrace.mark('commitSkipped')
+  }
 
-  // completed が来ない場合のタイムアウト保険
-  finalizeTimer = setTimeout(() => teardownSession('idle'), 8000)
+  await sessionPipeline.whenAllCompleted()
+  if (sessionPipeline.isAborted) return
+  // 確定がそろえば保険タイマーは不要。後処理中に発火すると貼り付け前に後始末されてしまう
+  clearFinalizeTimer()
+  sessionTrace.mark('sttDone')
+  // 区間が分かれない・切れすぎるときに閾値を調整するための材料
+  const vad = session.vadStats()
+  sessionTrace.setMeta({
+    segments: sessionPipeline.segmentCount,
+    vadAutoCommits: vad.autoCommits,
+    vadNoiseDb: vad.noiseDb,
+    vadMedianDb: vad.medianDb,
+    vadSpeechDb: vad.speechDb,
+    vadMaxPauseMs: vad.maxPauseMs,
+    vadSpeechPct: vad.speechRatio,
+    vadThresholdDb: vad.thresholdDb
+  })
+
+  try {
+    let text: string
+    if (editOriginal) {
+      const instruction = sessionPipeline.rawText()
+      if (!instruction) {
+        teardownSession('idle')
+        return
+      }
+      const endEdit = sessionTrace.startCorrection()
+      const result = await applyVoiceEdit(
+        editOriginal,
+        instruction,
+        apiKey,
+        config.correctionModel,
+        config.llmPriority
+      )
+      const edited = result?.content ?? null
+      endEdit(edited ? 'ok' : 'failed', result?.serviceTier)
+      sessionTrace.mark('llmDone')
+      if (sessionPipeline.isAborted) return
+      // 失敗時は貼り付けない（選択範囲を壊さない）
+      if (!edited) {
+        teardownSession('error', 'テキストの編集に失敗しました')
+        return
+      }
+      text = edited
+    } else {
+      text = await sessionPipeline.finalize(sessionTrace.deadlineAfterStop(CORRECTION_DEADLINE_MS))
+      if (sessionPipeline.isAborted) return
+      if (!text) {
+        teardownSession('idle')
+        return
+      }
+    }
+    await injectText(text)
+    sessionTrace.mark('paste')
+    sessionTrace.setMeta({ chars: text.length })
+    sessionTrace.report()
+  } catch (err) {
+    teardownSession('error', err instanceof Error ? err.message : '貼り付けに失敗しました')
+    return
+  }
+  teardownSession('idle')
 }
 
 export async function toggleRecording(): Promise<void> {
@@ -278,9 +450,9 @@ export async function toggleRecording(): Promise<void> {
   else await startRecording()
 }
 
-/** 録音中断（commit しないため結果は貼り付けられない）。 */
+/** 録音中断。録音中・停止処理中のどちらでも、結果は貼り付けない（補正も中断する）。 */
 function cancelRecording(): void {
-  if (!recording) return
+  if (!recording && currentState !== 'finalizing') return
   teardownSession('idle')
 }
 

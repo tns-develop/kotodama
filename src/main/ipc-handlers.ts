@@ -4,6 +4,7 @@ import { hasApiKey, loadConfig, saveApiKey, saveConfig } from './store'
 import {
   appendAudio,
   broadcastCurrentState,
+  onAudioEnd,
   failSessionWithAudioError,
   handleLongRecordingResponse
 } from './recording'
@@ -28,6 +29,8 @@ export function registerIpcHandlers(): void {
 
   /** 16-bit PCM チャンクを Realtime API セッションへ転送 */
   ipcMain.on(IPC.audioPcm, (_e, chunk: ArrayBuffer) => appendAudio(chunk))
+  /** マイク停止後、最後の PCM の後に届く合図。停止処理中ならすぐ commit する */
+  ipcMain.on(IPC.audioEnd, () => onAudioEnd())
   /** getUserMedia 失敗など、renderer 側の音声取得エラーをセッション失敗として扱う */
   ipcMain.on(IPC.audioError, (_e, message: string) => failSessionWithAudioError(message))
   /** オーバーレイ等の renderer 起動完了。現在の録音状態を即座に同期する */
