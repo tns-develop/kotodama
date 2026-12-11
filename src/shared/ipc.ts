@@ -57,6 +57,8 @@ export interface AppConfig {
   correctionModel: string
   /** 表記補正・音声編集で Priority 処理（service_tier: priority）を使うか。速いが料金増。既定 false */
   llmPriority: boolean
+  /** 表記補正・音声編集の system prompt 末尾に付ける追加ルール（用語・表記の好み）。空なら付けない */
+  correctionCustomPrompt: string
   /** 既存 STT を新既定へ寄せ済みか。設定UIには出さない */
   modelCatalogRev: number
   /** 修飾キーで録音開始/終了するか（Windows=Alt+Ctrl 1回、他=Control ダブルタップ開始・1回終了 / uiohook） */
@@ -78,6 +80,7 @@ export function getDefaultConfig(platform: KotodamaPlatform): AppConfig {
     llmCorrection: false,
     correctionModel: DEFAULT_CORRECTION_MODEL,
     llmPriority: false,
+    correctionCustomPrompt: '',
     modelCatalogRev: MODEL_CATALOG_REV,
     doubleControl: true,
     soundEnabled: true,

@@ -2,6 +2,7 @@
  * 音声編集モード（選択テキストを音声指示で書き換える）の LLM 呼び出し。
  */
 import { ChatCompletionResult, requestChatCompletion } from './chat'
+import { withCustomRules } from './post-process'
 
 /** 翻訳・構造変換は表記補正より生成量が多いため長めに取る */
 const VOICE_EDIT_TIMEOUT_MS = 8000
@@ -16,7 +17,11 @@ const SYSTEM_PROMPT = `あなたは「選択されたテキスト」を「音声
 
 【出力ルール】
 - 出力は書き換え後の本文だけ。前置き・説明・引用符・コードブロックは含めない。
-- 指示で変更を求められていない部分（言語・文体等）は元のテキストを維持する。`
+- 指示で変更を求められていない部分（言語・文体等）は元のテキストを維持する。
+
+【話者と分野】
+- 話者はソフトウェアエンジニアです。音声指示は音声認識の結果なので、技術用語がカタカナや誤変換になっていることがあります。開発・IT の文脈として解釈してください。
+- 出力に含める技術用語は、エンジニアが普段書く表記にする（製品・ライブラリ名は公式表記、略語は英字、定着したカタカナ語はカタカナ）。`
 
 /**
  * 選択テキストを音声指示に従って書き換える。失敗時は null。
@@ -28,11 +33,12 @@ export async function applyVoiceEdit(
   instruction: string,
   apiKey: string,
   model: string,
-  priority: boolean
+  priority: boolean,
+  customPrompt: string
 ): Promise<ChatCompletionResult | null> {
   const result = await requestChatCompletion({
     model,
-    systemPrompt: SYSTEM_PROMPT,
+    systemPrompt: withCustomRules(SYSTEM_PROMPT, customPrompt),
     userContent: `【元のテキスト】\n${original}\n\n【音声指示】\n${instruction}`,
     apiKey,
     timeoutMs: VOICE_EDIT_TIMEOUT_MS,

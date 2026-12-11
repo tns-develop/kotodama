@@ -414,7 +414,8 @@ async function finishSession(
         instruction,
         apiKey,
         config.correctionModel,
-        config.llmPriority
+        config.llmPriority,
+        config.correctionCustomPrompt
       )
       const edited = result?.content ?? null
       endEdit(edited ? 'ok' : 'failed', result?.serviceTier)

@@ -49,7 +49,29 @@ const SYSTEM_PROMPT = `あなたは日本語音声文字起こしの後処理ア
 - 敬語とタメ口を相互変換する
 - 内容を要約・追記・削除する
 - ひらがなが自然な語を無理に漢字にする（例: できる、わかる、ことはそのまま）
-- 話し言葉を書き言葉に直す`
+- 話し言葉を書き言葉に直す
+
+【話者と分野】
+話者はソフトウェアエンジニアで、開発・IT の話題が中心です。表記や同音異義語に迷ったら技術分野の語と表記を優先してください。
+- 製品・サービス・言語・ライブラリ・ツール名は公式表記にする（例: リアクト→React、タイプスクリプト→TypeScript、ギットハブ→GitHub、ドッカー→Docker）
+- 英字略語は大文字の英字にする（例: エーピーアイ→API、シーアイ→CI、ピーアール→PR）
+- コマンド・ファイル名・関数名などの識別子は英数字で書く（例: エヌピーエム インストール→npm install）
+- 開発でカタカナ表記が定着している語はカタカナのまま（例: デプロイ、コミット、マージ、リポジトリ、サーバー、ブラウザ）
+- 同音異義語は、文脈から技術の話と判断できるときは技術用語を選ぶ（例: 改修/回収、仕様/使用、構成/校正、移行/以降、起動/軌道）
+- 技術用語の表記を直すのは表記の修正であり、【してはいけないこと】の「言い回しを変える」には当たらない`
+
+/** 設定画面の追加ルールの上限。補正は停止から約 0.8 秒で打ち切るため、プロンプトを伸ばしすぎない */
+export const CUSTOM_PROMPT_MAX_CHARS = 2000
+
+/**
+ * 組み込みの system prompt の末尾に、ユーザーが設定画面で書いた追加ルールを付ける。
+ * 固定部分を先頭に揃えておく（プロンプトキャッシュが効くよう、変わる部分は末尾に置く）。
+ */
+export function withCustomRules(basePrompt: string, customPrompt: string): string {
+  const custom = customPrompt.trim().slice(0, CUSTOM_PROMPT_MAX_CHARS)
+  if (!custom) return basePrompt
+  return `${basePrompt}\n\n【ユーザー指定の用語・表記ルール】（上のルールより優先）\n${custom}`
+}
 
 function buildUserContent(text: string, context: string): string {
   const trimmed = context.trim()
@@ -71,7 +93,7 @@ export async function correctSegment(
 ): Promise<ChatCompletionResult | null> {
   return requestChatCompletion({
     model: config.correctionModel,
-    systemPrompt: SYSTEM_PROMPT,
+    systemPrompt: withCustomRules(SYSTEM_PROMPT, config.correctionCustomPrompt),
     userContent: buildUserContent(ruled, context),
     apiKey,
     timeoutMs: LLM_TIMEOUT_MS,

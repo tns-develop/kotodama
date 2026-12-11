@@ -47,7 +47,11 @@ export function openSettingsWindow(): void {
   settingsWindow = new BrowserWindow({
     width: 480,
     height: 620,
-    resizable: false,
+    // 縦だけ伸ばせる。ボタンは下に固定しているので、どの高さでも見える
+    resizable: true,
+    minWidth: 480,
+    maxWidth: 480,
+    minHeight: 420,
     title: 'Kotodama 設定',
     webPreferences: {
       preload: preloadPath(),
