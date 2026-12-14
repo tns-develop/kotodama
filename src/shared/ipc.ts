@@ -42,6 +42,12 @@ export type KotodamaPlatform =
   | 'cygwin'
   | 'netbsd'
 
+/**
+ * 停止後に LLM 補正をどこまで待つか。
+ * quality = 最後の区間の補正が終わるまで待つ（補正 1 回につき最大 3.5 秒）/ fast = 補正を最大約 1 秒待って打ち切る
+ */
+export type CorrectionWait = 'quality' | 'fast'
+
 export interface AppConfig {
   /** ストリーミングSTTモデル。差し替え可能にするため設定で保持 */
   model: string
@@ -55,6 +61,8 @@ export interface AppConfig {
   llmCorrection: boolean
   /** 表記補正・音声編集の Chat Completions モデル */
   correctionModel: string
+  /** 停止後に表記補正の完了をどこまで待つか。既定 quality（音声編集モードには関係しない） */
+  correctionWait: CorrectionWait
   /** 表記補正・音声編集で Priority 処理（service_tier: priority）を使うか。速いが料金増。既定 false */
   llmPriority: boolean
   /** 表記補正・音声編集の system prompt 末尾に付ける追加ルール（用語・表記の好み）。空なら付けない */
@@ -79,6 +87,7 @@ export function getDefaultConfig(platform: KotodamaPlatform): AppConfig {
     hotkey: platform === 'win32' ? '' : 'CommandOrControl+Shift+R',
     llmCorrection: false,
     correctionModel: DEFAULT_CORRECTION_MODEL,
+    correctionWait: 'quality',
     llmPriority: false,
     correctionCustomPrompt: '',
     modelCatalogRev: MODEL_CATALOG_REV,

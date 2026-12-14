@@ -246,7 +246,7 @@ npm run dev
 | **計測** | 新規 [`latency.ts`](../src/main/latency.ts)。停止時刻 T0 からの相対 ms で `audioEnd / commit / sttDone / llmDone / paste` と区間ごとの補正（ok / cut / failed、適用された service_tier）を記録し、`[kotodama] latency total=...` を 1 行出す。同じ内容を `userData/latency.jsonl` に追記する（配布ビルドでも集計できる） |
 | **区間分割** | 新規 [`vad.ts`](../src/main/vad.ts) `SilenceSegmenter`。main に届く PCM の RMS（約 -40 dBFS 以上を発話）を見て、発話 300ms 以上のあとに無音が 600ms 続いたら [`realtime.ts`](../src/main/realtime.ts) が commit する。区間ごとに `completed` が届く。当初は `server_vad` にしたが gpt-live-transcribe が非対応だったため、`turn_detection: null` のままアプリ側で区切る方式にした。コールバックは `item_id` 付き（`onCommitSent / onCommitted / onDelta / onCompleted / onCommitEmpty`）。`...transcription.failed` は空文字で確定扱い |
 | **区間ごとの補正** | 新規 [`transcript-pipeline.ts`](../src/main/transcript-pipeline.ts)。区間が確定したらすぐ `correctSegment()`（[`post-process.ts`](../src/main/post-process.ts)）を開始する。直前の区間を参考文脈として最大 100 文字渡す。区間は CJK 境界なら空文字、それ以外は半角スペースでつなぐ |
-| **補正の締切** | `CORRECTION_DEADLINE_MS = 800`（T0 から）。締切までに返らない補正は中断し、その区間はルール辞書補正の結果を貼る。音声編集モードは LLM の結果がないと貼れないので締切なし（8s） |
+| **補正の締切** | `CORRECTION_DEADLINE_MS = 800`（T0 から）。締切までに返らない補正は中断し、その区間はルール辞書補正の結果を貼る。音声編集モードは LLM の結果がないと貼れないので締切なし（8s）。**2026-12-14 に設定化**（下の「LLM 補正の待ち方の設定」。既定は品質優先。停止から 0.8 秒での打ち切りは廃止し、補正ごとに待つ上限を設けた） |
 | **commit の判断** | 250ms 固定待ちを廃止。worker がマイク停止後に `audio:end` を送り、main はそれを受けてすぐ判断する（保険 150ms）。最後の区切り以降に発話（100ms 以上）があるときだけ commit する。区間がまだ無ければ従来どおり全体を commit する。区切りの無音中に停止した場合は commit せず、STT 待ちがほぼゼロになる。音声 100ms 未満で区間もなければ何もせず終了 |
 | **確定待ち** | 送った commit の数を数え、`committed` か `input_audio_buffer_commit_empty`（致命的エラーにしない）が返るまで確定待ちに含める。停止直前に区切りの commit が出た場合もその区間を待つ |
 | **接続の事前確立** | [`chat.ts`](../src/main/chat.ts) を Node の `fetch` から Electron の `net.fetch`（Chromium の通信層、HTTP/2・OS の証明書とプロキシ）に変更。録音開始時と停止時に `session.defaultSession.preconnect()` で api.openai.com への接続を張る |
@@ -287,6 +287,30 @@ npm run dev
 - プロンプトが長くなった分、`latency.jsonl` の補正の ok / cut の割合が悪化していないか
 - カタカナの一般語（サーバー・ブラウザ）まで英字に変えていないか、技術でない話題の同音異義語を技術用語に寄せすぎていないか
 - STT 側の語彙プロンプト（Realtime の `transcription` への指定）は未対応。`gpt-live-transcribe` が受け付けるか未確認で、拒否されると `session.update` ごと失敗するため
+
+### LLM 補正の待ち方の設定（2026-12-14 実装済み・実機確認待ち）
+
+高速化（2026-12-08）のあと「LLM 補正が効いていない気がする」との指摘があり、`latency.jsonl` を集計した（ディクテーション 32 回、2026-12-08〜12-14）。
+
+- 停止直前に話した最後の区間の補正は 32 回中 20 回が打ち切り。全区間が打ち切り（全文が補正なし）は 10 回で、1 区間だけの短い発話はほぼこれに当たる
+- 補正 1 回の所要（gpt-6-luna、Priority ON）は p50 1.2 秒 / p90 2.5 秒 / 最大 3.2 秒。最後の区間は停止の 0.5〜0.9 秒後に確定するので、0.8 秒の締切までに残る時間は 0〜0.3 秒しかなく、原理的に間に合わない
+- 締切を過ぎてから補正を始め、すぐ中断した例も 3 回あった（API 料金だけかかる）
+- すぐ貼られて補正も効いていたのは、区切りの無音中に停止し、全区間の補正が録音中に終わっていたときだけ
+
+| 項目 | 実装内容 |
+| --- | --- |
+| **設定** | `AppConfig.correctionWait: 'quality' \| 'fast'`（既定 `quality`）。設定画面「補正の待ち方」。既存の config.json には項目がないので、`loadConfig` の既定値マージで品質優先になる |
+| **締切** | 締切 = max(停止 + 800ms（`MIN_CORRECTION_DEADLINE_MS`）, 未完了の補正のうち最後に始まったものの開始 + `CORRECTION_BUDGET_MS[wait]`)（[`recording.ts`](../src/main/recording.ts) `correctionDeadline()`、開始時刻は [`transcript-pipeline.ts`](../src/main/transcript-pipeline.ts) `lastPendingCorrectionStartedAt()`）。補正が全部終われば `finalize()` は締切を待たずに返るので、録音中に補正が済んだときの速さは変わらない |
+| **品質優先** | 補正 1 回につき最大 3500ms 待つ（実測の最大 3.2 秒を含む） |
+| **速さ優先** | 補正 1 回につき最大 1000ms 待つ。当初は停止から 800ms 固定だったが、最後の区間は停止の約 0.7 秒後に補正が始まるため 0.1 秒ほどしか待てず、毎回打ち切られていた（2026-12-14 の実測）。実測の分布では 1 秒以内に返る補正は約 3 割 |
+| **計測** | `latency.jsonl` に `wait`（quality / fast）を追加（ディクテーションで LLM 補正 ON のときだけ） |
+| **Luna (none)** | 補正・音声編集のモデルに「GPT-6 Luna (none)」（`gpt-6-luna-none`、推論なし）を追加。[`models.ts`](../src/shared/models.ts) の `CORRECTION_MODELS` は設定に保存する `id` と API に送る `apiModel` を分け、`chatModelParams()` が `model` と `reasoning_effort` / `temperature` を決める。gpt-6-luna の `reasoning_effort` は none / low / medium（既定）/ high / xhigh / max（公式モデルページ）。gpt-5.4-nano は公式で非推奨になっており、料金も Luna より高い |
+
+**未確認・要計測**
+
+- 品質優先での `total` の分布（見込みは通常 2 秒前後、遅いときで 3 秒強）と、`correctionSpans` の最後が `ok` になる割合
+- 3.5 秒で足りずに打ち切られる補正がどれくらいあるか
+- Luna (none) と Luna (low) の補正 1 回の所要（`model` で分けて比較）と、同音異義語・技術用語の補正の質。音声編集も同じモデルを使うので、書き換えの質が落ちないか
 
 ### UX
 

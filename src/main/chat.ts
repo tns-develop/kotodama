@@ -1,5 +1,5 @@
 import { net, session } from 'electron'
-import { chatSamplingForModel } from '@shared/models'
+import { chatModelParams } from '@shared/models'
 
 /**
  * OpenAI Chat Completions の単発呼び出し。表記補正（post-process）と
@@ -14,6 +14,7 @@ const OPENAI_ORIGIN = 'https://api.openai.com'
 const CHAT_COMPLETIONS_URL = `${OPENAI_ORIGIN}/v1/chat/completions`
 
 export interface ChatCompletionRequest {
+  /** 設定のモデル選択（CORRECTION_MODELS の id）。API のモデル名と推論の強さはここから決まる */
   model: string
   systemPrompt: string
   userContent: string
@@ -66,8 +67,7 @@ export async function requestChatCompletion({
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
-        model,
-        ...chatSamplingForModel(model),
+        ...chatModelParams(model),
         ...(priority ? { service_tier: 'priority' } : {}),
         messages: [
           { role: 'system', content: systemPrompt },

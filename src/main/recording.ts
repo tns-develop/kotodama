@@ -4,7 +4,14 @@
  */
 import { globalShortcut } from 'electron'
 import { performance } from 'node:perf_hooks'
-import { AppConfig, IPC, LongRecordingAction, RecordingState, RecordingStatePayload } from '@shared/ipc'
+import {
+  AppConfig,
+  CorrectionWait,
+  IPC,
+  LongRecordingAction,
+  RecordingState,
+  RecordingStatePayload
+} from '@shared/ipc'
 import { loadApiKey, loadConfig } from './store'
 import { createSttAdapter, SttSession } from './realtime'
 import { injectText } from './text-injector'
@@ -44,8 +51,16 @@ const PCM_BYTES_PER_SEC = 48000
 const MIN_COMMIT_BYTES = PCM_BYTES_PER_SEC / 10
 /** audio:end が届かないときの保険。通常は数 ms で届く */
 const AUDIO_END_FALLBACK_MS = 150
-/** 停止から貼り付けまでの LLM 補正の締切。間に合わない区間はルール辞書補正だけで貼る */
-const CORRECTION_DEADLINE_MS = 800
+/** どちらの待ち方でも、停止からこれより早くは補正を打ち切らない */
+const MIN_CORRECTION_DEADLINE_MS = 800
+/**
+ * 1 回の補正を待つ上限（補正の開始から）。間に合わない区間はルール辞書補正だけで貼る。
+ * 実測は p50 1.2 秒・p90 2.5 秒・最大 3.2 秒（gpt-6-luna、2026-12 の latency.jsonl）
+ */
+const CORRECTION_BUDGET_MS: Record<CorrectionWait, number> = {
+  quality: 3500,
+  fast: 1000
+}
 /** 停止後に STT の確定が来ないときの保険 */
 const FINALIZE_TIMEOUT_MS = 8000
 
@@ -268,7 +283,8 @@ async function startRecording(): Promise<void> {
     stt: config.model,
     delay: config.delay,
     model: usesLlm ? config.correctionModel : undefined,
-    priority: usesLlm ? config.llmPriority : undefined
+    priority: usesLlm ? config.llmPriority : undefined,
+    wait: correct ? config.correctionWait : undefined
   })
   const sessionPipeline = new TranscriptPipeline({
     config,
@@ -352,6 +368,21 @@ export function onAudioEnd(): void {
 }
 
 /**
+ * 補正を待つ締切（performance.now 基準の絶対時刻）。全区間の確定後に呼ぶ（全補正が始まっている）。
+ * 最後に始まった補正に、待ち方ごとの上限（品質優先 3.5 秒 / 速さ優先 1 秒）まで時間を与える。
+ * 補正がすべて終わっていれば finalize は締切を待たずに返る。
+ */
+function correctionDeadline(
+  wait: CorrectionWait,
+  sessionTrace: LatencyTrace,
+  sessionPipeline: TranscriptPipeline
+): number {
+  const min = sessionTrace.deadlineAfterStop(MIN_CORRECTION_DEADLINE_MS)
+  const lastStart = sessionPipeline.lastPendingCorrectionStartedAt()
+  return lastStart === null ? min : Math.max(min, lastStart + CORRECTION_BUDGET_MS[wait])
+}
+
+/**
  * 停止後の後半。必要なときだけ commit し、全区間の確定を待って貼り付ける。
  * teardown（キャンセル・エラー・タイムアウト）されたら pipeline.isAborted で気づいて何もしない。
  */
@@ -428,7 +459,9 @@ async function finishSession(
       }
       text = edited
     } else {
-      text = await sessionPipeline.finalize(sessionTrace.deadlineAfterStop(CORRECTION_DEADLINE_MS))
+      text = await sessionPipeline.finalize(
+        correctionDeadline(config.correctionWait, sessionTrace, sessionPipeline)
+      )
       if (sessionPipeline.isAborted) return
       if (!text) {
         teardownSession('idle')

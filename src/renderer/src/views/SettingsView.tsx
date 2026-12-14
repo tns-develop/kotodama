@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   getDefaultConfig,
   type AppConfig,
+  type CorrectionWait,
   type MacPermissionKind,
   type MacPermissionState,
   type MacPermissionStatus,
@@ -12,6 +13,11 @@ import { eventToAccelerator, isValidAccelerator, keySavedPlaceholder } from '../
 import { listAudioInputDevices, type AudioInputDevice } from '../lib/audio-devices'
 
 const DELAY_OPTIONS: TranscriptionDelay[] = ['minimal', 'low', 'medium', 'high', 'xhigh']
+
+const CORRECTION_WAIT_OPTIONS: ReadonlyArray<{ value: CorrectionWait; label: string }> = [
+  { value: 'quality', label: '品質優先（補正が終わるまで待つ）' },
+  { value: 'fast', label: '速さ優先（補正を最大約1秒待って打ち切る）' }
+]
 
 /** main 側の CUSTOM_PROMPT_MAX_CHARS と揃える（main でも同じ長さで切る） */
 const CUSTOM_PROMPT_MAX_CHARS = 2000
@@ -178,6 +184,7 @@ export function SettingsView() {
         hotkey: config.hotkey.trim(),
         llmCorrection: config.llmCorrection,
         correctionModel: config.correctionModel,
+        correctionWait: config.correctionWait,
         llmPriority: config.llmPriority,
         correctionCustomPrompt: config.correctionCustomPrompt.trim(),
         doubleControl: config.doubleControl,
@@ -304,6 +311,23 @@ export function SettingsView() {
         </label>
 
         <label className="field">
+          <span>補正の待ち方</span>
+          <select
+            value={config.correctionWait}
+            onChange={(e) => update('correctionWait', e.target.value as CorrectionWait)}
+          >
+            {CORRECTION_WAIT_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
+              </option>
+            ))}
+          </select>
+          <small>
+            品質優先は停止から貼り付けまで通常2秒前後かかります。速さ優先は2秒弱で貼り付けますが、間に合わなかった部分は補正なしになります。
+          </small>
+        </label>
+
+        <label className="field">
           <span>補正の用語・表記ルール（任意）</span>
           <textarea
             value={config.correctionCustomPrompt}
@@ -325,7 +349,7 @@ export function SettingsView() {
             <span>LLM の Priority 処理を使う（応答が速くなる / 料金が上がる）</span>
           </label>
           <small>
-            文脈補正と音声編集に適用されます。補正は停止から約0.8秒で打ち切り、間に合わなかった部分は補正なしで貼り付けます。
+            文脈補正と音声編集に適用されます。品質優先では貼り付けまでの待ち時間が短くなります。
           </small>
         </div>
 

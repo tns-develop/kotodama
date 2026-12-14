@@ -24,6 +24,8 @@ interface Segment {
   ruled: string
   /** LLM 補正の結果。null は未完了または失敗 */
   corrected: string | null
+  /** LLM 補正を始めた時刻（performance.now 基準）。品質優先の締切計算に使う */
+  correctionStartedAt: number | null
   controller: AbortController | null
   correction: Promise<void> | null
   endCorrection: CorrectionEnd | null
@@ -119,6 +121,16 @@ export class TranscriptPipeline {
     return new Promise((resolve) => this.waiters.push(resolve))
   }
 
+  /** 未完了の補正のうち、最後に始まったものの開始時刻。未完了がなければ null */
+  lastPendingCorrectionStartedAt(): number | null {
+    let latest: number | null = null
+    for (const seg of this.segments) {
+      if (!seg.correction || seg.corrected !== null || seg.correctionStartedAt === null) continue
+      if (latest === null || seg.correctionStartedAt > latest) latest = seg.correctionStartedAt
+    }
+    return latest
+  }
+
   /** 確定テキストを連結したもの（音声編集の指示文に使う） */
   rawText(): string {
     return joinSegments(this.segments.map((s) => s.raw ?? ''))
@@ -185,6 +197,7 @@ export class TranscriptPipeline {
         raw: null,
         ruled: '',
         corrected: null,
+        correctionStartedAt: null,
         controller: null,
         correction: null,
         endCorrection: null
@@ -201,6 +214,7 @@ export class TranscriptPipeline {
     const end = trace.startCorrection()
     seg.controller = controller
     seg.endCorrection = end
+    seg.correctionStartedAt = performance.now()
     seg.correction = correctSegment(seg.ruled, this.contextBefore(seg), config, apiKey, controller.signal)
       .then((result) => {
         if (result && !controller.signal.aborted) {
