@@ -20,6 +20,15 @@ export const CORRECTION_MODELS = [
   { id: 'gpt-5.4-nano', apiModel: 'gpt-5.4-nano', label: 'GPT-5.4 nano' }
 ] as const
 
+/**
+ * 既定は GPT-6 Luna (low)。latency.jsonl の補正 1 回の所要（中央値）で比べて決めた（2026-12-14）:
+ * - Luna (none) は low と変わらなかった（1.16 秒 / 6 回 vs 1.20 秒 / 64 回）。時間の大半は推論ではなく
+ *   通信の往復と応答が始まるまでの待ちとみられる。速さの利点が見えず、同音異義語の判断が雑になる
+ *   おそれもある（質は未検証）ので既定にしなかった。none は 6 回だけの計測なので選択肢には残す
+ * - nano は 0.2〜0.3 秒速かった（同じ日で 0.85 秒 / 5 回 vs 1.18 秒 / 17 回。nano は 1 回の録音分だけ）が、
+ *   公式で非推奨、料金が Luna より高く、Priority も効かないので既定にしなかった
+ * - Luna の中央値は日によって 1.07〜1.78 秒と、モデルの差より日ごとの差のほうが大きい
+ */
 export const DEFAULT_CORRECTION_MODEL = CORRECTION_MODELS[0].id
 
 export type ChatSampling = { reasoning_effort: string } | { temperature: number }
