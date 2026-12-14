@@ -55,7 +55,7 @@ globalShortcut (main)
 | --- | --- | --- |
 | worker | 非表示。マイク取得・PCM 送信 | （なし） |
 | overlay | 録音中の浮遊ピル（delta プレビュー） | `#overlay` |
-| settings | API キー・delay・ホットキー設定 | `#settings` |
+| settings | 設定（左サイドバーでカテゴリを切り替え） | `#settings` |
 
 ### 主要ファイル
 
@@ -77,6 +77,8 @@ src/
 │   ├── index.html        # CSP（blob/worker 許可済み）
 │   └── src/
 │       ├── App.tsx       # worker / settings / overlay ビュー
+│       ├── views/SettingsView.tsx  # 設定画面の枠（読み込み・保存・サイドバー・フッター）
+│       ├── views/settings/         # 設定画面のカテゴリ別パネル、共通部品、CSS
 │       ├── audio.ts      # getUserMedia, AudioContext.resume()
 │       └── pcm-worklet.js
 └── shared/ipc.ts         # IPC チャンネル名・型・DEFAULT_CONFIG
@@ -280,7 +282,7 @@ npm run dev
 | --- | --- |
 | **技術用語ルール（固定）** | [`post-process.ts`](../src/main/post-process.ts) の `SYSTEM_PROMPT` に【話者と分野】を追加。話者はエンジニアとして、製品・ライブラリ名は公式表記（リアクト→React）、略語は英字（API / CI / PR）、識別子は英数字、定着したカタカナ語（デプロイ・コミット）はそのまま、同音異義語は技術の意味を優先（改修 / 仕様）。音声編集（[`voice-edit.ts`](../src/main/voice-edit.ts)）にも同じ前提を短く入れた。既定文を設定ファイルに書くと後で改善しても既存ユーザーに届かないため、固定部分はコードに置く |
 | **追加ルール（設定）** | `AppConfig.correctionCustomPrompt`（既定 `''`）。設定画面の「補正の用語・表記ルール（任意）」で入力する。`withCustomRules()` が system prompt の末尾に【ユーザー指定の用語・表記ルール】として付ける（固定部分より優先）。上限 2000 文字（`CUSTOM_PROMPT_MAX_CHARS`、renderer の `maxLength` と main の切り詰めの両方）。補正と音声編集の両方で使う |
-| **設定画面のレイアウト** | `.settings` を 100vh の縦 flex にし、本文（`.settings-body`）だけをスクロールさせる。保存・キャンセル・初期値に戻すと保存結果のメッセージは `.settings-footer` に固定（背景は `Canvas` で本文が透けない）。メッセージはボタンの上の独立した行に出し、種類で色を分ける（ok=緑 / error=赤 / info=グレー）。「保存しました」は 3 秒で消える。設定ウィンドウは縦だけリサイズ可（幅 480 固定、最小高さ 420） |
+| **設定画面のレイアウト** | `.settings` を 100vh の縦 flex にし、本文（`.settings-body`）だけをスクロールさせる。保存・キャンセル・初期値に戻すと保存結果のメッセージは `.settings-footer` に固定（背景は `Canvas` で本文が透けない）。メッセージはボタンの上の独立した行に出し、種類で色を分ける（ok=緑 / error=赤 / info=グレー）。「保存しました」は 3 秒で消える。設定ウィンドウは縦だけリサイズ可（幅 480 固定、最小高さ 420）。**2026-12-14 に左サイドバー型へ作り直し**（下の「設定画面の左サイドバー化」） |
 
 **未確認・要計測**
 
@@ -312,6 +314,20 @@ npm run dev
 - 3.5 秒で足りずに打ち切られる補正がどれくらいあるか
 - 2026-12-14 の比較（補正 1 回の所要の中央値）: Luna (none) 1.16 秒（6 回）、Luna (low) 1.20 秒（64 回）、nano 0.96 秒（12 回。同じ日だけで比べると nano 0.85 秒 / Luna (low) 1.18 秒）。none に速さの利点は見えなかったので既定は Luna (low) のまま。理由は [`models.ts`](../src/shared/models.ts) の `DEFAULT_CORRECTION_MODEL` のコメントに残した。none と nano は回数が少ないので、差を詰めたいならもう少し回数を取る
 - Luna (none) の補正の質（同音異義語・技術用語）は未検証。音声編集も同じモデルを使うので、書き換えの質が落ちないかも含めて見る
+
+### 設定画面の左サイドバー化（2026-12-14 実装済み・実機確認待ち）
+
+項目が増えて縦に長くなったため、左サイドバーでカテゴリを切り替える形にした。`AppConfig`・保存形式・IPC は変えていない。
+
+| 項目 | 実装内容 |
+| --- | --- |
+| **カテゴリ** | 一般（API キー・効果音）/ 音声認識（マイク・モデル・言語・delay）/ AI補正（文脈補正・音声編集・両者の共通設定）/ ホットキー / 権限（macOS のみ）。一覧は [`SettingsView.tsx`](../src/renderer/src/views/SettingsView.tsx) の `CATEGORIES`、中身は `views/settings/*Panel.tsx` |
+| **項目の足し方** | 該当パネルに `SwitchRow` / `SelectRow` / `SettingRow`（[`controls.tsx`](../src/renderer/src/views/settings/controls.tsx)）を足し、`onSave` の `setConfig` に渡す項目にも加える（加え忘れると保存されない） |
+| **保存** | 従来どおり「保存」を押すまで反映しない。他カテゴリの変更は見えないので、最後に保存した内容と違えばフッターに「未保存の変更があります」を出す。「すべて初期値に戻す」は全カテゴリが対象（API キーは対象外） |
+| **気づかせる表示** | API キー未設定なら「一般」、権限の不足や再起動待ちがあれば「権限」に点を出す。ホットキーのエラーは「ホットキー」へ切り替えて見せる |
+| **キー録音** | 状態は `HotkeyPanel` が持つ。カテゴリを切り替えるとパネルごと外れて録音も止まる。録音中の ESC は `preventDefault` で消費し、`SettingsView` 側は `defaultPrevented` を見て閉じない |
+| **見た目** | 設定専用の CSS は `views/settings/settings.css`。色は `light-dark()` の変数で持つ。CSP で `data:` の画像が使えないので、アイコンは SVG を直接描く |
+| **ウィンドウ** | 720×620、最小 640×440。縦横ともリサイズ可 |
 
 ### UX
 

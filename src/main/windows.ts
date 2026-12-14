@@ -45,13 +45,12 @@ export function openSettingsWindow(): void {
     return
   }
   settingsWindow = new BrowserWindow({
-    width: 480,
+    width: 720,
     height: 620,
-    // 縦だけ伸ばせる。ボタンは下に固定しているので、どの高さでも見える
+    // 最小幅は、サイドバーと操作部品（幅 240）が横に並んで収まる大きさ
     resizable: true,
-    minWidth: 480,
-    maxWidth: 480,
-    minHeight: 420,
+    minWidth: 640,
+    minHeight: 440,
     title: 'Kotodama 設定',
     webPreferences: {
       preload: preloadPath(),

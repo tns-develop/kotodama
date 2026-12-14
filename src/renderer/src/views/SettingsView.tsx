@@ -2,28 +2,22 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   getDefaultConfig,
   type AppConfig,
-  type CorrectionWait,
   type MacPermissionKind,
-  type MacPermissionState,
-  type MacPermissionStatus,
-  type TranscriptionDelay
+  type MacPermissionStatus
 } from '@shared/ipc'
-import { CORRECTION_MODELS, STT_MODELS } from '@shared/models'
-import { eventToAccelerator, isValidAccelerator, keySavedPlaceholder } from '../lib/accelerator'
+import { isValidAccelerator } from '../lib/accelerator'
 import { listAudioInputDevices, type AudioInputDevice } from '../lib/audio-devices'
+import { CategoryIcon, type CategoryIconName } from './settings/controls'
+import { CorrectionPanel } from './settings/CorrectionPanel'
+import { GeneralPanel } from './settings/GeneralPanel'
+import { HotkeyPanel } from './settings/HotkeyPanel'
+import { PermissionsPanel, permissionsNeedAttention } from './settings/PermissionsPanel'
+import { SpeechPanel } from './settings/SpeechPanel'
+import type { UpdateConfig } from './settings/types'
+import './settings/settings.css'
 
-const DELAY_OPTIONS: TranscriptionDelay[] = ['minimal', 'low', 'medium', 'high', 'xhigh']
-
-const CORRECTION_WAIT_OPTIONS: ReadonlyArray<{ value: CorrectionWait; label: string }> = [
-  { value: 'quality', label: '品質優先（補正が終わるまで待つ）' },
-  { value: 'fast', label: '速さ優先（補正を最大約1秒待って打ち切る）' }
-]
-
-/** main 側の CUSTOM_PROMPT_MAX_CHARS と揃える（main でも同じ長さで切る） */
-const CUSTOM_PROMPT_MAX_CHARS = 2000
-
-/** 「保存しました」を消すまでの時間 */
-const SAVED_MESSAGE_MS = 3000
+/** 「保存しました」などの結果を消すまでの時間 */
+const RESULT_MESSAGE_MS = 3000
 
 type MessageTone = 'ok' | 'error' | 'info'
 
@@ -32,28 +26,30 @@ interface FooterMessage {
   tone: MessageTone
 }
 
-const PERMISSION_LABELS: Record<MacPermissionState, string> = {
-  granted: '許可済み',
-  denied: '拒否',
-  notDetermined: '未設定',
-  needsSetup: '要設定',
-  unknown: '不明'
-}
+/** カテゴリの id はアイコン名を兼ねる */
+type Category = CategoryIconName
 
-function permissionBadgeClass(state: MacPermissionState): string {
-  if (state === 'granted') return 'perm-badge perm-badge--ok'
-  if (state === 'denied') return 'perm-badge perm-badge--bad'
-  return 'perm-badge perm-badge--warn'
+const CATEGORIES: ReadonlyArray<{ id: Category; label: string; macOnly?: boolean }> = [
+  { id: 'general', label: '一般' },
+  { id: 'speech', label: '音声認識' },
+  { id: 'correction', label: 'AI補正' },
+  { id: 'hotkey', label: 'ホットキー' },
+  { id: 'permissions', label: '権限', macOnly: true }
+]
+
+function isSameConfig(a: AppConfig, b: AppConfig): boolean {
+  return (Object.keys(a) as Array<keyof AppConfig>).every((key) => a[key] === b[key])
 }
 
 export function SettingsView() {
+  const [category, setCategory] = useState<Category>('general')
   const [config, setConfig] = useState<AppConfig | null>(null)
+  /** 最後に読み込んだ / 保存した内容。未保存の変更があるかの判定に使う */
+  const [savedConfig, setSavedConfig] = useState<AppConfig | null>(null)
   const [apiKeyInput, setApiKeyInput] = useState('')
   const [keySaved, setKeySaved] = useState(false)
   const [message, setMessageState] = useState<FooterMessage | null>(null)
   const messageTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const [recordingKey, setRecordingKey] = useState(false)
-  const [recordingHint, setRecordingHint] = useState('')
   const [macPerms, setMacPerms] = useState<MacPermissionStatus | null>(null)
   const [audioDevices, setAudioDevices] = useState<AudioInputDevice[]>([])
 
@@ -85,11 +81,18 @@ export function SettingsView() {
     }
   }, [])
 
+  // BrowserWindow の title は index.html の <title> で上書きされるため、こちらで付け直す
+  useEffect(() => {
+    document.title = 'Kotodama 設定'
+  }, [])
+
   useEffect(() => {
     void (async () => {
-      const loaded = await window.api.getConfig()
+      // 「未設定」の表示が一瞬出ないよう、キーの有無と設定は揃ってから反映する
+      const [loaded, hasKey] = await Promise.all([window.api.getConfig(), window.api.hasApiKey()])
       setConfig(loaded)
-      setKeySaved(await window.api.hasApiKey())
+      setSavedConfig(loaded)
+      setKeySaved(hasKey)
       await refreshMacPermissions()
       await refreshAudioDevices()
     })()
@@ -103,46 +106,19 @@ export function SettingsView() {
     return () => window.removeEventListener('focus', onFocus)
   }, [refreshMacPermissions])
 
-  // キー録音: capture フェーズでウィンドウ全体の keydown を捕捉
-  useEffect(() => {
-    if (!recordingKey) {
-      setRecordingHint('')
-      return
-    }
-    window.focus()
-    const onKey = (e: KeyboardEvent): void => {
-      e.preventDefault()
-      if (e.repeat) return
-      if (e.key === 'Escape') {
-        setRecordingKey(false)
-        return
-      }
-      const accel = eventToAccelerator(e)
-      if (accel) {
-        setConfig((prev) => (prev ? { ...prev, hotkey: accel } : prev))
-        setRecordingKey(false)
-        return
-      }
-      setRecordingHint('修飾キー＋通常キーを押してください（例: Ctrl+Shift+R）')
-    }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [recordingKey])
-
-  // ESC で閉じる（キー録音中は上の capture が優先されるため無視）
+  // ESC で閉じる。キー録音が使った ESC（defaultPrevented）と、その押しっぱなしの続きは無視する
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key !== 'Escape') return
-      if (recordingKey) return
+      if (e.key !== 'Escape' || e.defaultPrevented || e.repeat) return
       window.api.closeSettings()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [recordingKey])
+  }, [])
 
-  const update = <K extends keyof AppConfig>(key: K, value: AppConfig[K]): void => {
+  const update = useCallback<UpdateConfig>((key, value) => {
     setConfig((prev) => (prev ? { ...prev, [key]: value } : prev))
-  }
+  }, [])
 
   const openPane = async (kind: MacPermissionKind): Promise<void> => {
     await window.api.openMacPrivacyPane(kind)
@@ -154,21 +130,24 @@ export function SettingsView() {
     await refreshAudioDevices()
   }
 
-  if (!config) return <div className="settings">読み込み中…</div>
+  if (!config || !savedConfig) return <div className="settings settings--loading">読み込み中…</div>
 
-  const isWin = window.api.platform === 'win32'
-  const doubleTapLabel = isWin
-    ? 'Alt+Ctrl を同時に押して離す（1回で開始 / 録音中も1回で終了）'
-    : 'Control ダブルタップで録音開始 / 録音中は Control 1 回で終了'
+  const isDirty = apiKeyInput.trim() !== '' || !isSameConfig(config, savedConfig)
+
+  /** ホットキーのエラー。別のカテゴリを見ていても直せるよう、ホットキーの画面へ切り替える */
+  const showHotkeyError = (text: string): void => {
+    setCategory('hotkey')
+    setMessage(text, 'error')
+  }
 
   const onSave = async (): Promise<void> => {
     const hotkeyEmpty = !config.hotkey.trim()
     if (hotkeyEmpty && !config.doubleControl) {
-      setMessage('ホットキーまたはダブルタップのいずれかを有効にしてください', 'error')
+      showHotkeyError('ホットキーまたはダブルタップのいずれかを有効にしてください')
       return
     }
     if (!hotkeyEmpty && !isValidAccelerator(config.hotkey)) {
-      setMessage('ホットキーが無効です（修飾キー＋通常キーの組み合わせが必要）', 'error')
+      showHotkeyError('ホットキーが無効です（修飾キー＋通常キーの組み合わせが必要）')
       return
     }
     try {
@@ -193,15 +172,15 @@ export function SettingsView() {
         voiceEditEnabled: config.voiceEditEnabled
       })
       setConfig(result.config)
+      setSavedConfig(result.config)
       await refreshMacPermissions()
       if (!result.hotkeyOk) {
-        setMessage(
-          'ホットキーを登録できませんでした（他アプリと競合の可能性）。前の設定に戻しました',
-          'error'
+        showHotkeyError(
+          'ホットキーを登録できませんでした（他アプリと競合の可能性）。前の設定に戻しました'
         )
         return
       }
-      setMessage('保存しました', 'ok', SAVED_MESSAGE_MS)
+      setMessage('保存しました', 'ok', RESULT_MESSAGE_MS)
     } catch (err) {
       setMessage(err instanceof Error ? err.message : '保存に失敗しました', 'error')
     }
@@ -211,285 +190,81 @@ export function SettingsView() {
     const defaults = getDefaultConfig(window.api.platform)
     setConfig({ ...defaults })
     void refreshMacPermissions()
-    setMessage('初期値に戻しました（未保存）', 'info')
+    setMessage('すべて初期値に戻しました（未保存）', 'info', RESULT_MESSAGE_MS)
   }
+
+  const isMac = window.api.platform === 'darwin'
+  const categories = CATEGORIES.filter((c) => isMac || !c.macOnly)
+  const attention: Partial<Record<Category, string>> = {
+    general: keySaved ? undefined : 'API キーが未設定です',
+    permissions: permissionsNeedAttention(macPerms) ? '確認が必要な権限があります' : undefined
+  }
+
+  // 結果やエラーを優先し、何もなければ未保存の変更を知らせる
+  const footerMessage: FooterMessage | null =
+    message ?? (isDirty ? { text: '未保存の変更があります', tone: 'info' } : null)
 
   return (
     <div className="settings">
-      <div className="settings-body">
-        <h1>Kotodama 設定</h1>
-
-        <label className="field">
-          <span>OpenAI APIキー {keySaved && <em>(保存済み)</em>}</span>
-          <input
-            type="password"
-            value={apiKeyInput}
-            placeholder={keySavedPlaceholder(keySaved)}
-            onChange={(e) => setApiKeyInput(e.target.value)}
-            autoComplete="off"
-          />
-          <small>safeStorage で暗号化して保存されます。</small>
-        </label>
-
-        <label className="field">
-          <span>音声入力モデル</span>
-          <select value={config.model} onChange={(e) => update('model', e.target.value)}>
-            {STT_MODELS.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.label}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label className="field">
-          <span>表記補正・音声編集のモデル</span>
-          <select
-            value={config.correctionModel}
-            onChange={(e) => update('correctionModel', e.target.value)}
+      <nav className="settings-sidebar" aria-label="設定のカテゴリ">
+        {categories.map((c) => (
+          <button
+            key={c.id}
+            type="button"
+            className="category"
+            aria-current={c.id === category ? 'page' : undefined}
+            title={attention[c.id]}
+            onClick={() => setCategory(c.id)}
           >
-            {CORRECTION_MODELS.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.label}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label className="field">
-          <span>言語ヒント (空欄で自動判定)</span>
-          <input
-            type="text"
-            value={config.language}
-            placeholder="ja"
-            onChange={(e) => update('language', e.target.value.trim())}
-          />
-        </label>
-
-        <label className="field">
-          <span>遅延 / 精度 (delay)</span>
-          <select
-            value={config.delay}
-            onChange={(e) => update('delay', e.target.value as TranscriptionDelay)}
-          >
-            {DELAY_OPTIONS.map((d) => (
-              <option key={d} value={d}>
-                {d}
-                {d === 'minimal' ? '（最速）' : d === 'xhigh' ? '（高精度）' : ''}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label className="field">
-          <span>使用するマイク</span>
-          <select
-            value={config.microphoneDeviceId}
-            onChange={(e) => update('microphoneDeviceId', e.target.value)}
-          >
-            <option value="">システム既定</option>
-            {audioDevices.map((d) => (
-              <option key={d.deviceId} value={d.deviceId}>
-                {d.label}
-              </option>
-            ))}
-            {config.microphoneDeviceId &&
-              !audioDevices.some((d) => d.deviceId === config.microphoneDeviceId) && (
-                <option value={config.microphoneDeviceId}>以前のデバイス（未接続）</option>
-              )}
-          </select>
-          <small>マイク権限許可後にデバイス名が表示されます。</small>
-        </label>
-
-        <label className="field field--row">
-          <input
-            type="checkbox"
-            checked={config.llmCorrection}
-            onChange={(e) => update('llmCorrection', e.target.checked)}
-          />
-          <span>漢字変換をLLMで文脈補正する（追加課金あり）</span>
-        </label>
-
-        <label className="field">
-          <span>補正の待ち方</span>
-          <select
-            value={config.correctionWait}
-            onChange={(e) => update('correctionWait', e.target.value as CorrectionWait)}
-          >
-            {CORRECTION_WAIT_OPTIONS.map((o) => (
-              <option key={o.value} value={o.value}>
-                {o.label}
-              </option>
-            ))}
-          </select>
-          <small>
-            品質優先は停止から貼り付けまで通常2秒前後かかります。速さ優先は2秒弱で貼り付けますが、間に合わなかった部分は補正なしになります。
-          </small>
-        </label>
-
-        <label className="field">
-          <span>補正の用語・表記ルール（任意）</span>
-          <textarea
-            value={config.correctionCustomPrompt}
-            rows={4}
-            maxLength={CUSTOM_PROMPT_MAX_CHARS}
-            placeholder={'例:\n「くべ」→ kube\n社内サービス名 Kotodama\n英字の前後に空白を入れない'}
-            onChange={(e) => update('correctionCustomPrompt', e.target.value)}
-          />
-          <small>文脈補正と音声編集に使われます。技術用語は空欄でも優先されます。</small>
-        </label>
-
-        <div className="field">
-          <label className="field--row">
-            <input
-              type="checkbox"
-              checked={config.llmPriority}
-              onChange={(e) => update('llmPriority', e.target.checked)}
-            />
-            <span>LLM の Priority 処理を使う（応答が速くなる / 料金が上がる）</span>
-          </label>
-          <small>
-            文脈補正と音声編集に適用されます。品質優先では貼り付けまでの待ち時間が短くなります。
-          </small>
-        </div>
-
-        <div className="field">
-          <label className="field--row">
-            <input
-              type="checkbox"
-              checked={config.voiceEditEnabled}
-              onChange={(e) => update('voiceEditEnabled', e.target.checked)}
-            />
-            <span>
-              テキストを選択してから録音すると、話した指示でその場を書き換える（音声編集モード /
-              追加課金あり）
-            </span>
-          </label>
-          <small>録音開始時に選択の有無を確認するため、通常の音声入力の開始が僅かに遅くなります。</small>
-        </div>
-
-        <div className="field">
-          <span>録音トグルのホットキー</span>
-          <div className="hotkey-row">
-            <input
-              type="text"
-              value={config.hotkey}
-              placeholder="例: CommandOrControl+Shift+R"
-              onChange={(e) => update('hotkey', e.target.value.trim())}
-            />
-            <button
-              type="button"
-              className={`record-key${recordingKey ? ' record-key--active' : ''}`}
-              onClick={() => setRecordingKey((v) => !v)}
-            >
-              {recordingKey ? 'キーを押す…' : 'キーを録音'}
-            </button>
-          </div>
-          <small>
-            {isWin
-              ? '空欄の場合は Alt+Ctrl 1回のみ。「キーを録音」は globalShortcut 用（例: Ctrl+Shift+R）'
-              : 'Electron アクセラレータ形式（例: CommandOrControl+Shift+R）。直接入力も可'}
-          </small>
-          {recordingHint && <small className="recording-hint">{recordingHint}</small>}
-        </div>
-
-        <label className="field field--row">
-          <input
-            type="checkbox"
-            checked={config.doubleControl}
-            onChange={(e) => update('doubleControl', e.target.checked)}
-          />
-          <span>{doubleTapLabel}</span>
-        </label>
-
-        {macPerms && (
-          <section className="permissions">
-            <h2>macOS 権限</h2>
-            <p className="permissions-note">
-              マイクとアクセシビリティを許可してください。オンなのに効かないときは「権限をリセット」で許可を消し、再起動後に取り直します。
-            </p>
-
-            <div className="perm-row">
-              <div className="perm-info">
-                <span className="perm-name">マイク</span>
-                <span className={permissionBadgeClass(macPerms.microphone)}>
-                  {PERMISSION_LABELS[macPerms.microphone]}
-                </span>
-              </div>
-              <div className="perm-actions">
-                <button type="button" className="secondary" onClick={() => void requestMic()}>
-                  許可を要求
-                </button>
-                <button type="button" className="secondary" onClick={() => void openPane('microphone')}>
-                  設定を開く
-                </button>
-              </div>
-            </div>
-
-            <div className="perm-row">
-              <div className="perm-info">
-                <span className="perm-name">アクセシビリティ</span>
-                <span className={permissionBadgeClass(macPerms.accessibility)}>
-                  {PERMISSION_LABELS[macPerms.accessibility]}
-                </span>
-                <small>貼り付けと Control ダブルタップに必要</small>
-              </div>
-              <div className="perm-actions">
-                <button type="button" className="secondary" onClick={() => void openPane('accessibility')}>
-                  設定を開く
-                </button>
-              </div>
-            </div>
-
-            {macPerms.restartRequired && (
-              <div className="perm-row">
-                <div className="perm-info">
-                  <span className="perm-name">反映</span>
-                  <span className="perm-badge perm-badge--warn">再起動が必要</span>
-                  <small>アクセシビリティの変更を反映するには再起動してください</small>
-                </div>
-                <div className="perm-actions">
-                  <button type="button" className="secondary" onClick={() => void window.api.relaunchApp()}>
-                    Kotodama を再起動
-                  </button>
-                </div>
-              </div>
+            <CategoryIcon name={c.id} />
+            <span>{c.label}</span>
+            {attention[c.id] && (
+              <span className="category-dot" role="img" aria-label={attention[c.id]} />
             )}
+          </button>
+        ))}
+      </nav>
 
-            <div className="perm-actions">
-              <button type="button" className="secondary" onClick={() => void window.api.resetMacPermissions()}>
-                権限をリセット
-              </button>
-            </div>
-          </section>
-        )}
-
-        <label className="field field--row">
-          <input
-            type="checkbox"
-            checked={config.soundEnabled}
-            onChange={(e) => update('soundEnabled', e.target.checked)}
+      {/* key を変えて作り直し、カテゴリを切り替えたらスクロール位置を先頭へ戻す */}
+      <main className="settings-body" key={category}>
+        <h1>{CATEGORIES.find((c) => c.id === category)?.label}</h1>
+        {category === 'general' && (
+          <GeneralPanel
+            config={config}
+            update={update}
+            apiKeyInput={apiKeyInput}
+            onApiKeyInput={setApiKeyInput}
+            keySaved={keySaved}
           />
-          <span>録音の開始・終了時に効果音を鳴らす</span>
-        </label>
-      </div>
-
-      <div className="settings-footer">
-        {message && (
-          <p className={`message message--${message.tone}`} role="status">
-            {message.text}
-          </p>
         )}
-        <div className="actions">
-          <button onClick={() => void onSave()}>保存</button>
-          <button className="secondary" onClick={() => window.api.closeSettings()}>
-            キャンセル
-          </button>
-          <button className="secondary" onClick={onReset}>
-            初期値に戻す
-          </button>
-        </div>
-      </div>
+        {category === 'speech' && (
+          <SpeechPanel config={config} update={update} audioDevices={audioDevices} />
+        )}
+        {category === 'correction' && <CorrectionPanel config={config} update={update} />}
+        {category === 'hotkey' && <HotkeyPanel config={config} update={update} />}
+        {category === 'permissions' && (
+          <PermissionsPanel
+            perms={macPerms}
+            onRequestMic={() => void requestMic()}
+            onOpenPane={(kind) => void openPane(kind)}
+          />
+        )}
+      </main>
+
+      <footer className="settings-footer">
+        <button type="button" className="btn btn--plain" onClick={onReset}>
+          すべて初期値に戻す
+        </button>
+        <p className={`message message--${footerMessage?.tone ?? 'info'}`} role="status">
+          {footerMessage?.text}
+        </p>
+        <button type="button" className="btn" onClick={() => window.api.closeSettings()}>
+          キャンセル
+        </button>
+        <button type="button" className="btn btn--primary" onClick={() => void onSave()}>
+          保存
+        </button>
+      </footer>
     </div>
   )
 }
