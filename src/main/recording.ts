@@ -7,6 +7,9 @@
  * - 録音中に接続が切れた・エラーになったときは、確定した区間の文と音声を履歴に残して知らせる
  * - 貼れなかったセッションも計測ログに outcome を付けて残す
  * 結果は履歴（history.ts）に残し、トレイから貼り直せる（補強 4）
+ *
+ * 貼ったあとも、声で直せる（感動 C の試作）: 貼った文を voice-fix.ts に覚えさせ、
+ * 直すモード（startFixRecording）では選択の代わりにその文を音声指示で直し、取り消してから貼り直す
  */
 import { globalShortcut } from 'electron'
 import { basename } from 'node:path'
@@ -38,6 +41,7 @@ import { addHistory } from './history'
 import { AudioKeeper, maskSecrets } from './recovery'
 import type { ProjectFilesPrompt } from './post-process'
 import { applyVoiceEdit } from './voice-edit'
+import { deliverFix, markFixStale, rememberResult, setEscapeOwned } from './voice-fix'
 import { setCtrlKeyMode } from './global-keys'
 import { ensureMicrophoneAccess, runMacPermissionOnboarding } from './permissions'
 import {
@@ -58,8 +62,10 @@ let recording = false
 let currentState: RecordingState = 'idle'
 let finalizeTimer: ReturnType<typeof setTimeout> | null = null
 let appendedBytes = 0
-/** 非 null なら音声編集モード。書き換え対象の選択テキストを保持する */
+/** 非 null なら音声編集モードか直すモード。書き換え対象の選択テキスト（直すモードでは直前に貼った文）を保持する */
 let editOriginalText: string | null = null
+/** このセッションの用途。teardown で dictate に戻す */
+let sessionMode: RecordingMode = 'dictate'
 /** startRecording の前処理中フラグ。選択検出の待ち時間中の多重起動を防ぐ */
 let starting = false
 /** このセッションの区間管理と計測。teardown で破棄する */
@@ -161,7 +167,7 @@ function buildStatePayload(state: RecordingState, message?: string): RecordingSt
   return {
     state,
     message,
-    mode: editOriginalText ? 'edit' : 'dictate',
+    mode: sessionMode,
     selectionPreview: buildSelectionPreview()
   }
 }
@@ -286,6 +292,7 @@ function teardownSession(finalState: RecordingState, message: string | undefined
   }
   clearLongRecordingTimers()
   globalShortcut.unregister('Escape')
+  setEscapeOwned(false)
   stopClipWatcher()
   clearFinalizeTimer()
   pendingAudioEnd = null
@@ -319,6 +326,7 @@ function teardownSession(finalState: RecordingState, message: string | undefined
   // 次のセッションへ持ち越さないようクリアする（上の setState より後なので、
   // このセッションの最終状態は編集モードのまま renderer へ届く）
   editOriginalText = null
+  sessionMode = 'dictate'
 }
 
 /** 履歴に残す（補強 4）。文も音声もなければ何もしない。アプリの名前を待つので少し遅れて入る */
@@ -368,8 +376,8 @@ function failSession(message: string): void {
   let rescued = ''
   if (active && record) {
     const raw = active.rawText()
-    // 音声編集の指示は、途中までだと書き換えに使えない。指示と音声だけ残す
-    const text = record.mode === 'edit' ? '' : active.currentText()
+    // 音声編集・直すモードの指示は、途中までだと書き換えに使えない。指示と音声だけ残す（貼れる文にはしない）
+    const text = record.mode === 'dictate' ? active.currentText() : ''
     const pcm = sessionAudio?.take() ?? null
     if (text || raw || pcm) {
       saveHistory(record, { raw, text, outcome: text ? 'partial' : 'failed', note: message }, pcm)
@@ -384,7 +392,8 @@ function failSession(message: string): void {
   teardownSession('error', `${message}${rescued}`, 'error')
 }
 
-async function startRecording(): Promise<void> {
+/** fixOriginal を渡すと直すモード（選択は調べず、その文を音声指示で直す。感動 C） */
+async function startRecording(fixOriginal: string | null = null): Promise<void> {
   // 選択検出の待ち時間中は recording が false のままなので、多重起動をここで弾く。
   // finalizing 中に始めると、前のセッションの後始末が新しいセッションを止めてしまう
   if (recording || starting || currentState === 'finalizing') return
@@ -418,13 +427,23 @@ async function startRecording(): Promise<void> {
   // 前面のエディタで開いているプロジェクトのファイル名を AI 補正に渡す（感動 D）。
   // 選択の検出（Cmd+C）より前に始め、前面のアプリとウィンドウが変わらないうちに読む
   const projectLookup =
-    config.llmCorrection && config.projectFolders.length ? lookUpProject(config.projectFolders, frontApp) : null
-  // 選択テキストがあれば音声編集モードに入る。await を含むため recording=true より前に
-  // 済ませる（recording=true から adapter.connect までは同期で通す必要がある）
-  editOriginalText = config.voiceEditEnabled ? await captureSelectionIfAny() : null
-  if (editOriginalText) {
-    console.log(`[kotodama] voice edit mode: ${editOriginalText.length} chars selected`)
+    !fixOriginal && config.llmCorrection && config.projectFolders.length
+      ? lookUpProject(config.projectFolders, frontApp)
+      : null
+  if (fixOriginal) {
+    editOriginalText = fixOriginal
+    console.log(`[kotodama] voice fix mode: ${fixOriginal.length} chars to fix`)
+  } else {
+    // 前に貼った文は、この録音の後にはもう取り消しで置き換えない（感動 C）
+    markFixStale('new-recording')
+    // 選択テキストがあれば音声編集モードに入る。await を含むため recording=true より前に
+    // 済ませる（recording=true から adapter.connect までは同期で通す必要がある）
+    editOriginalText = config.voiceEditEnabled ? await captureSelectionIfAny() : null
+    if (editOriginalText) {
+      console.log(`[kotodama] voice edit mode: ${editOriginalText.length} chars selected`)
+    }
   }
+  sessionMode = fixOriginal ? 'fix' : editOriginalText ? 'edit' : 'dictate'
 
   starting = false
   recording = true
@@ -432,12 +451,13 @@ async function startRecording(): Promise<void> {
   appendedBytes = 0
   // 前の録音のあとに出していた知らせ（文字起こしし直しの結果など）は、録音の表示に置き換える
   clearOverlayNotice(false)
-  const record: SessionRecord = { at: Date.now(), mode: editOriginalText ? 'edit' : 'dictate', app: frontApp }
+  const record: SessionRecord = { at: Date.now(), mode: sessionMode, app: frontApp }
   const audio = new AudioKeeper()
   sessionRecord = record
   sessionAudio = audio
   // Escape で中断できるようにする（best-effort）
   globalShortcut.register('Escape', () => cancelRecording())
+  setEscapeOwned(true)
   setState('connecting')
   showOverlay()
 
@@ -459,7 +479,7 @@ async function startRecording(): Promise<void> {
   const sessionTrace = new LatencyTrace()
   sessionTrace.setMeta({
     startSelectionMs: sinceStart(),
-    mode: editOriginal ? 'edit' : 'dictate',
+    mode: sessionMode,
     // 音声編集モードに入った理由の確認用（選択したつもりがないのに edit になっていないか）
     editChars: editOriginal ? editOriginal.length : undefined,
     stt: config.model,
@@ -644,8 +664,9 @@ function correctionDeadline(
   return lastStart === null ? min : Math.max(min, lastStart + CORRECTION_BUDGET_MS[wait])
 }
 
+const PASTE_KEY = process.platform === 'darwin' ? '⌘V' : 'Ctrl+V'
 /** 貼れなかったとき（アクセシビリティの許可がない）にピルへ出す文 */
-const COPIED_MESSAGE = 'アクセシビリティの許可がないので貼れませんでした。⌘V で貼ってください'
+const COPIED_MESSAGE = `アクセシビリティの許可がないので貼れませんでした。${PASTE_KEY} で貼ってください`
 
 /**
  * 停止後の後半。必要なときだけ commit し、全区間の確定を待って貼り付ける。
@@ -713,13 +734,16 @@ async function finishSession(
   let text: string
   let raw: string
   if (editOriginal) {
+    const fixing = record.mode === 'fix'
     raw = sessionPipeline.rawText()
     if (incomplete) {
-      // 指示の一部が欠けたまま書き換えると、選択範囲を意図しない形に変えてしまう。編集せず、指示と音声を残す
+      // 指示の一部が欠けたまま書き換えると、選択範囲（直すモードでは貼った文）を意図しない形に変えてしまう。
+      // 書き換えず、指示と音声を残す
       const pcm = audio.take()
       saveHistory(record, { raw, text: '', outcome: 'failed', note: missing }, pcm)
       sessionTrace.report(incompleteOutcome, missing)
-      teardownSession('error', `${missing}。編集せず、${pcm ? '音声' : '指示'}を履歴に残しました`, incompleteOutcome)
+      const kept = `${pcm ? '音声' : '指示'}を履歴に残しました`
+      teardownSession('error', `${missing}。${fixing ? '直さず' : '編集せず'}、${kept}`, incompleteOutcome)
       return
     }
     if (!raw) {
@@ -727,16 +751,21 @@ async function finishSession(
       return
     }
     const endEdit = sessionTrace.startCorrection()
-    const result = await applyVoiceEdit(editOriginal, raw, apiKey, config, dictionary)
+    const result = await applyVoiceEdit(editOriginal, raw, apiKey, config, dictionary, fixing ? 'last' : 'selection')
     const edited = result?.content ?? null
     endEdit(edited ? 'ok' : 'failed', result?.serviceTier)
     sessionTrace.mark('llmDone')
     if (sessionPipeline.isAborted) return
-    // 失敗時は貼り付けない（選択範囲を壊さない）。話した指示は履歴に残す
+    // 失敗時は貼り付けない（選択範囲・貼った文を壊さない）。話した指示は履歴に残す
     if (!edited) {
-      saveHistory(record, { raw, text: '', outcome: 'failed', note: 'テキストの編集に失敗しました' }, null)
-      sessionTrace.report('error', 'テキストの編集に失敗しました')
-      teardownSession('error', 'テキストの編集に失敗しました（指示は履歴に残しました）', 'error')
+      const failure = fixing ? '直せませんでした' : 'テキストの編集に失敗しました'
+      saveHistory(record, { raw, text: '', outcome: 'failed', note: failure }, null)
+      sessionTrace.report('error', failure)
+      teardownSession('error', `${failure}（指示は履歴に残しました）`, 'error')
+      return
+    }
+    if (fixing) {
+      await finishFix(edited, raw, record, sessionTrace, sessionPipeline)
       return
     }
     text = edited
@@ -771,6 +800,7 @@ async function finishSession(
   } catch (err) {
     // キー送出に失敗した。文はクリップボードに入っている（貼り付けはクリップボードを経由する）
     const message = err instanceof Error ? err.message : '貼り付けに失敗しました'
+    rememberResult(text, 'not-pasted')
     saveHistory(record, { raw, text, outcome: 'copied', note: message }, incomplete ? audio.take() : null)
     sessionTrace.report('error', message)
     teardownSession('error', `${message}（文はクリップボードに入っています）`, 'error')
@@ -778,6 +808,8 @@ async function finishSession(
   }
   sessionTrace.mark('paste')
   sessionTrace.setMeta({ chars: text.length })
+  // 貼った文を、声で直す相手にする（感動 C）。選択範囲の書き換え・貼れなかった文は、直せるが取り消しでは置き換えない
+  rememberResult(text, delivered === 'copied' ? 'not-pasted' : editOriginal ? 'selection-edit' : null)
 
   // 足りない分があれば、音声を残して文字起こしし直せるようにする
   const pcm = incomplete ? audio.take() : null
@@ -818,6 +850,52 @@ async function finishSession(
   }
   sessionTrace.report('ok')
   teardownSession('idle', undefined, 'ok')
+}
+
+/**
+ * 直すモードの後半（感動 C）。直した文を届ける: 置き換えてよいときは取り消してから貼り、
+ * それ以外はクリップボードに入れて理由を出す
+ */
+async function finishFix(
+  fixed: string,
+  instruction: string,
+  record: SessionRecord,
+  sessionTrace: LatencyTrace,
+  sessionPipeline: TranscriptPipeline
+): Promise<void> {
+  let delivery: Awaited<ReturnType<typeof deliverFix>>
+  try {
+    delivery = await deliverFix(fixed)
+  } catch (err) {
+    // キー送出に失敗した。直した文はクリップボードに入っている（取り消しの前でも後でも）
+    const message = err instanceof Error ? err.message : '貼り付けに失敗しました'
+    saveHistory(record, { raw: instruction, text: fixed, outcome: 'copied', note: message }, null)
+    sessionTrace.report('error', message)
+    if (!sessionPipeline.isAborted) {
+      teardownSession('error', `${message}（直した文はクリップボードに入っています）`, 'error')
+    }
+    return
+  }
+  sessionTrace.mark('paste')
+  // どれだけ置き換えられたか、置き換えなかった理由は何が多いかを見る
+  sessionTrace.setMeta({ chars: fixed.length, fixReplaced: delivery.replaced, fixBlocked: delivery.block })
+  const reason = delivery.reason ? `${delivery.reason}、置き換えませんでした` : null
+  saveHistory(record, { raw: instruction, text: fixed, outcome: delivery.replaced ? 'pasted' : 'copied', note: reason }, null)
+  if (sessionPipeline.isAborted) return
+  if (!delivery.replaced) {
+    sessionTrace.report('copied')
+    // ピルは 2 行で切れるので、置き換えなかったことは「クリップボードに入れました」で伝え、理由だけ添える（履歴には全文）
+    teardownSession('error', `直した文をクリップボードに入れました。${PASTE_KEY} で貼れます（${delivery.reason}）`, 'copied')
+    return
+  }
+  console.log(`[kotodama] voice fix: replaced the last result (${fixed.length} chars)`)
+  sessionTrace.report('ok')
+  teardownSession('idle', undefined, 'ok')
+}
+
+/** 直前に貼った文を、声で直す録音を始める（感動 C）。録音中・確定処理中は何もしない */
+export async function startFixRecording(original: string): Promise<void> {
+  await startRecording(original)
 }
 
 export async function toggleRecording(): Promise<void> {

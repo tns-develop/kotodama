@@ -22,6 +22,7 @@ import { showOverlayNotice } from './windows'
 import { loadApiKey, loadConfig } from './store'
 import { transcribeFile } from './recovery'
 import { applyRuleDictionary, correctSegment } from './post-process'
+import { rememberResult } from './voice-fix'
 
 /** トレイのメニューが閉じて、前のアプリにキー入力が戻るのを待つ */
 const MENU_CLOSE_MS = 150
@@ -51,8 +52,11 @@ export async function pasteHistoryEntry(id: string, delayMs = MENU_CLOSE_MS): Pr
   if (isSessionActive()) return
   try {
     const result = await pasteOrCopy(entry.text)
+    // 貼った文も、声で直す相手にする（感動 C）
+    rememberResult(entry.text, result === 'copied' ? 'not-pasted' : null)
     if (result === 'copied') notify(`アクセシビリティの許可がないので貼れませんでした。${PASTE_KEY} で貼ってください`, 'error')
   } catch (err) {
+    rememberResult(entry.text, 'not-pasted')
     notify(`貼れませんでした（文はクリップボードに入っています）`, 'error')
     console.error('[kotodama] paste from history failed:', err instanceof Error ? err.message : err)
   }
@@ -105,7 +109,7 @@ export async function retranscribeHistoryEntry(id: string, from: 'tray' | 'windo
       return { ok: false, error: failure ?? '文字起こしし直せませんでした' }
     }
     let text = applyRuleDictionary(result.text, config.dictionary)
-    // 音声編集の指示は、元の選択範囲を残していないので書き換えには使えない。指示の文だけを残す
+    // 音声編集・直すモードの指示は、元の文を残していないので書き換えには使えない。指示の文だけを残す
     if (entry.mode === 'dictate' && config.llmCorrection) {
       const corrected = await correctSegment(text, '', config, apiKey, new AbortController().signal, config.dictionary)
       if (corrected) text = corrected.content
@@ -114,7 +118,12 @@ export async function retranscribeHistoryEntry(id: string, from: 'tray' | 'windo
       raw: result.text,
       text,
       outcome: 'recovered',
-      note: entry.mode === 'edit' ? '音声編集の指示です（編集はしていません）' : null,
+      note:
+        entry.mode === 'edit'
+          ? '音声編集の指示です（編集はしていません）'
+          : entry.mode === 'fix'
+            ? '直す指示です（直してはいません）'
+            : null,
       hasAudio: false,
       audioSec: null
     })

@@ -35,6 +35,18 @@ const WAIT_DESCRIPTIONS: Record<CorrectionWait, string> = {
 /** main 側の CUSTOM_PROMPT_MAX_CHARS と揃える（main でも同じ長さで切る） */
 const CUSTOM_PROMPT_MAX_CHARS = 2000
 
+/** 「貼ったあとに、声で直す」の説明。始め方が OS と Control ダブルタップの設定で変わる */
+function voiceFixDescription(platform: string, doubleControl: boolean): string {
+  const example = '（例:「やっぱり 4 時」「もっと短く」）'
+  if (platform !== 'darwin') {
+    return `「ホットキー」で決めたキーを押すと、直前に貼った文を直す録音になります${example}。直した文はクリップボードに入れます（Windows では置き換えません）。追加課金があります。`
+  }
+  const start = doubleControl
+    ? `声で入力して貼ったあと、ほかのキーやクリックをする前に Control を 1 回押すと、今貼った文を直す録音になります${example}。「ホットキー」で決めたキーでも始められます。`
+    : `「ホットキー」で決めたキーを押すと、直前に貼った文を直す録音になります${example}。Control ダブルタップを ON にすると、貼った直後の Control 1 回でも始められます。`
+  return `${start}取り消し（⌘Z）を送ってから、直した文を貼ります。貼ったあとに別の操作をしたときとターミナルでは、置き換えずにクリップボードに入れます。追加課金があります。`
+}
+
 export function CorrectionPanel({ config, update }: ConfigPanelProps) {
   return (
     <>
@@ -72,6 +84,12 @@ export function CorrectionPanel({ config, update }: ConfigPanelProps) {
           description="テキストを選択してから録音すると働きます。追加課金があります。選択の有無を確認するため、通常の音声入力の開始が僅かに遅くなります。"
           checked={config.voiceEditEnabled}
           onChange={(v) => update('voiceEditEnabled', v)}
+        />
+        <SwitchRow
+          label="貼ったあとに、声で直す（試作）"
+          description={voiceFixDescription(window.api.platform, config.doubleControl)}
+          checked={config.voiceFix}
+          onChange={(v) => update('voiceFix', v)}
         />
       </SettingGroup>
 

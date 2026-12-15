@@ -49,6 +49,8 @@ export function loadConfig(): AppConfig {
     merged.projectFolders = sanitizeProjectFolders(merged.projectFolders)
     merged.historyMax = sanitizeHistoryMax(merged.historyMax)
     if (typeof merged.pasteLastHotkey !== 'string') merged.pasteLastHotkey = ''
+    if (typeof merged.fixHotkey !== 'string') merged.fixHotkey = ''
+    if (typeof merged.voiceFix !== 'boolean') merged.voiceFix = defaults.voiceFix
     // 判定は保存ファイル側。マージ後だと defaults の rev で寄せ済みに見える。
     if (parsed.modelCatalogRev == null) {
       merged.model = defaults.model

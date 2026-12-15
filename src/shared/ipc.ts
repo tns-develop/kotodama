@@ -152,6 +152,14 @@ export interface AppConfig {
   historyMax: number
   /** 最後の結果をもう一度貼るホットキー（Electron accelerator）。空文字なら未登録（既定） */
   pasteLastHotkey: string
+  /**
+   * 貼ったあとに、今貼った文を声で直せるようにするか（感動 C の試作）。既定 true。
+   * macOS では、貼ったあと別の操作をする前に Control を 1 回押すと直す録音になる（Control ダブルタップが ON のとき）。
+   * 直すときは取り消し（Cmd+Z）を送ってから直した文を貼る。置き換えてよいと確かめられないときはクリップボードに入れる
+   */
+  voiceFix: boolean
+  /** 直前の結果を声で直すホットキー（Electron accelerator）。空文字なら未登録（既定） */
+  fixHotkey: string
 }
 
 export function getDefaultConfig(platform: KotodamaPlatform): AppConfig {
@@ -178,7 +186,9 @@ export function getDefaultConfig(platform: KotodamaPlatform): AppConfig {
     clipboardRefs: false,
     historyEnabled: true,
     historyMax: DEFAULT_HISTORY_MAX,
-    pasteLastHotkey: ''
+    pasteLastHotkey: '',
+    voiceFix: true,
+    fixHotkey: ''
   }
 }
 
@@ -191,18 +201,23 @@ export interface SetConfigResult {
   hotkeyOk: boolean
   /** 「最後の結果をもう一度貼る」の登録に成功したか（失敗時は config.pasteLastHotkey は直前の有効値に戻る） */
   pasteLastHotkeyOk: boolean
+  /** 「直前の結果を声で直す」の登録に成功したか（失敗時は config.fixHotkey は直前の有効値に戻る） */
+  fixHotkeyOk: boolean
 }
 
 export type RecordingState = 'idle' | 'connecting' | 'recording' | 'finalizing' | 'error'
 
-/** 録音セッションの用途。dictate=カーソル位置へ挿入 / edit=選択範囲を音声指示で書き換え */
-export type RecordingMode = 'dictate' | 'edit'
+/**
+ * 録音セッションの用途。dictate=カーソル位置へ挿入 / edit=選択範囲を音声指示で書き換え /
+ * fix=直前に貼った文を音声指示で直す（感動 C）
+ */
+export type RecordingMode = 'dictate' | 'edit' | 'fix'
 
 export interface RecordingStatePayload {
   state: RecordingState
   message?: string
   mode?: RecordingMode
-  /** 編集モード時、書き換え対象の選択テキスト先頭（オーバーレイ表示用） */
+  /** 編集モード時、書き換え対象の選択テキスト先頭（直すモードでは直す文の先頭。オーバーレイ表示用） */
   selectionPreview?: string
 }
 

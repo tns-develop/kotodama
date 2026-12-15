@@ -9,10 +9,22 @@ const STATE_LABELS: Record<RecordingState, string> = {
   error: 'エラー'
 }
 
-/** 音声編集モードで差し替えるラベル（未定義の状態は STATE_LABELS を使う） */
-const EDIT_STATE_LABELS: Partial<Record<RecordingState, string>> = {
-  recording: '編集内容を聞き取り中',
-  finalizing: '編集を反映中…'
+/** 音声編集モード・直すモードで差し替えるラベル（未定義の状態は STATE_LABELS を使う） */
+const MODE_STATE_LABELS: Partial<Record<RecordingMode, Partial<Record<RecordingState, string>>>> = {
+  edit: {
+    recording: '編集内容を聞き取り中',
+    finalizing: '編集を反映中…'
+  },
+  fix: {
+    recording: '直す内容を聞き取り中',
+    finalizing: '直しています…'
+  }
+}
+
+/** 書き換える相手のチップの見出し */
+const TARGET_CHIP_LABELS: Partial<Record<RecordingMode, string>> = {
+  edit: '選択中',
+  fix: '直す文'
 }
 
 /** 録音状態の浮遊ピル。聞き取り中のテキストを逐次表示する。 */
@@ -64,9 +76,9 @@ export function OverlayView() {
     }
   }, [])
 
-  const label = (mode === 'edit' && EDIT_STATE_LABELS[state]) || STATE_LABELS[state]
-  const showSelection =
-    mode === 'edit' && selectionPreview && state !== 'idle' && state !== 'error'
+  const label = MODE_STATE_LABELS[mode]?.[state] || STATE_LABELS[state]
+  const targetLabel = TARGET_CHIP_LABELS[mode]
+  const showSelection = targetLabel && selectionPreview && state !== 'idle' && state !== 'error'
   const showClips = clipCount > 0 && (state === 'recording' || state === 'finalizing')
   const showProject = projectName && (state === 'recording' || state === 'finalizing')
   const showFailures = failures > 0 && (state === 'recording' || state === 'finalizing')
@@ -85,7 +97,11 @@ export function OverlayView() {
 
   return (
     <div className="overlay">
-      {showSelection && <div className="edit-chip">選択中: {selectionPreview}</div>}
+      {showSelection && (
+        <div className="edit-chip">
+          {targetLabel}: {selectionPreview}
+        </div>
+      )}
       {showClips && <div className="edit-chip">コピー {clipCount} 件を文に添えます</div>}
       {showProject && <div className="edit-chip">{projectName} のファイル名で書きます</div>}
       {showFailures && (

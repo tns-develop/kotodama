@@ -79,6 +79,12 @@ export function ensureAccessibilityAccess(promptIfNeeded = true): boolean {
   return systemPreferences.isTrustedAccessibilityClient(promptIfNeeded)
 }
 
+/** キーの見張り（uiohook）が要る設定か。Control の操作と、声で直す（感動 C、macOS）ための見張り */
+function needsKeyHook(): boolean {
+  const config = loadConfig()
+  return config.doubleControl || (config.voiceFix && process.platform === 'darwin')
+}
+
 function stopWatcher(): void {
   if (!watcher) return
   clearInterval(watcher)
@@ -88,7 +94,7 @@ function stopWatcher(): void {
 /** 許可後もフックが起動しなければ、再起動しないと反映されない。 */
 export function reportHookState(): void {
   if (process.platform !== 'darwin') return
-  const needsHook = loadConfig().doubleControl
+  const needsHook = needsKeyHook()
   if (!needsHook || isDoubleCtrlRunning() || wasUiohookLoadFailed()) {
     restartRequired = false
     return
@@ -178,7 +184,7 @@ export function startPermissionWatcher(retryDoubleControl: () => void): void {
     if (micState() !== 'granted' || accessibilityState() !== 'granted') return
     retryDoubleControl()
     reportHookState()
-    const needsHook = loadConfig().doubleControl
+    const needsHook = needsKeyHook()
     if (!needsHook || isDoubleCtrlRunning() || wasUiohookLoadFailed() || restartRequired) {
       stopWatcher()
     }

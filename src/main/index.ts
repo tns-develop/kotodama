@@ -5,12 +5,12 @@ import { dirname, join } from 'node:path'
 import { getCACertificates, setDefaultCACertificates } from 'node:tls'
 import { app, type App, globalShortcut, session as electronSession } from 'electron'
 import { hasApiKey, loadConfig } from './store'
-import { stopDoubleCtrl } from './global-keys'
+import { stopKeyHook } from './global-keys'
 import { IPC } from '@shared/ipc'
 import { createWorkerWindow, openHistoryWindow, openSettingsWindow, sendToHistoryViews } from './windows'
 import { initTray, refreshTray } from './tray'
 import { closeSession, getCurrentState, isRecording, toggleRecording } from './recording'
-import { applyDoubleControl, registerHotkeys } from './hotkeys'
+import { applyKeyHook, registerHotkeys } from './hotkeys'
 import { configureHistory, historyPayload, onHistoryChange } from './history'
 import { pasteHistoryEntry, retranscribeHistoryEntry } from './history-actions'
 import { registerIpcHandlers } from './ipc-handlers'
@@ -117,13 +117,13 @@ if (!gotTheLock) {
     })
 
     registerIpcHandlers()
-    registerHotkeys(config.hotkey, config.pasteLastHotkey)
-    applyDoubleControl(config.doubleControl)
+    registerHotkeys(config.hotkey, config.pasteLastHotkey, config.fixHotkey)
+    applyKeyHook(config)
     // 起動直後の処理と競合しないよう少し遅らせて、貼り付け用の nut.js を先読みする
     setTimeout(warmUpKeyboard, 2000)
     if (app.isPackaged) {
       void runMacPermissionOnboarding()
-      startPermissionWatcher(() => applyDoubleControl(loadConfig().doubleControl))
+      startPermissionWatcher(() => applyKeyHook(loadConfig()))
     }
     console.log(
       `[kotodama] ready: tray & worker window initialized. version=${app.getVersion()}, hotkey=${config.hotkey}, apiKey=${hasApiKey() ? 'set' : 'unset'}`
@@ -136,7 +136,7 @@ if (!gotTheLock) {
 
   app.on('will-quit', () => {
     globalShortcut.unregisterAll()
-    stopDoubleCtrl()
+    stopKeyHook()
     closeSession()
   })
 }

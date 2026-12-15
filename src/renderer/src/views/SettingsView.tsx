@@ -210,6 +210,15 @@ export function SettingsView() {
       showHotkeyError('「最後の結果をもう一度貼る」に、録音のホットキーと同じキーは使えません')
       return
     }
+    const fixKey = config.fixHotkey.trim()
+    if (fixKey && !isValidAccelerator(fixKey)) {
+      showHotkeyError('「直前の結果を声で直す」のホットキーが無効です（修飾キー＋通常キーの組み合わせが必要）')
+      return
+    }
+    if (fixKey && (fixKey === config.hotkey.trim() || fixKey === pasteLast)) {
+      showHotkeyError('「直前の結果を声で直す」に、ほかのホットキーと同じキーは使えません')
+      return
+    }
     try {
       if (apiKeyInput.trim()) {
         await window.api.saveApiKey(apiKeyInput.trim())
@@ -235,6 +244,8 @@ export function SettingsView() {
         soundEnabled: config.soundEnabled,
         microphoneDeviceId: config.microphoneDeviceId,
         voiceEditEnabled: config.voiceEditEnabled,
+        voiceFix: config.voiceFix,
+        fixHotkey: fixKey,
         clipboardRefs: config.clipboardRefs,
         historyEnabled: config.historyEnabled,
         historyMax: config.historyMax,
@@ -254,6 +265,12 @@ export function SettingsView() {
       if (!result.pasteLastHotkeyOk) {
         showHotkeyError(
           '「最後の結果をもう一度貼る」のホットキーを登録できませんでした（他アプリと競合の可能性）。前の設定に戻しました'
+        )
+        return
+      }
+      if (!result.fixHotkeyOk) {
+        showHotkeyError(
+          '「直前の結果を声で直す」のホットキーを登録できませんでした（他アプリと競合の可能性）。前の設定に戻しました'
         )
         return
       }

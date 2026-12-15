@@ -67,9 +67,12 @@ src/
 │   ├── recording.ts      # 録音ライフサイクル (startRecording / stopRecording / teardownSession)
 │   ├── realtime.ts       # GptRealtimeWhisperAdapter (SttAdapter IF)
 │   ├── text-injector.ts  # clipboard + Cmd/Ctrl+V で貼り付け
-│   ├── keyboard.ts       # nut.js キー送出の共通化 (text-injector / selection)
+│   ├── keyboard.ts       # nut.js キー送出の共通化 (text-injector / selection / voice-fix)。送ったキーを直近 1 秒だけ覚える
 │   ├── selection.ts      # 選択テキスト検出（音声編集モード判定）
-│   ├── voice-edit.ts     # 選択テキストの書き換え (gpt-5.4-nano)
+│   ├── voice-edit.ts     # 選択テキストの書き換え・直前に貼った文の直し (gpt-5.4-nano)
+│   ├── voice-fix.ts      # 貼ったあとに声で直す（感動 C の試作）。貼った文を覚え、貼ったあとの操作を見て、取り消してから貼り直す
+│   ├── global-keys.ts    # uiohook。Control ダブルタップ・Control 1 回（声で直す）・貼ったあとのキーとクリックの知らせ
+│   ├── hotkeys.ts / key-match.ts  # ホットキー 3 つの登録 / ホットキーの書き方と見えた打鍵の照らし合わせ
 │   ├── chat.ts           # Chat Completions 共通呼び出し (post-process / voice-edit)
 │   ├── term-learning.ts  # 使うほど言葉を覚える（補正の前後の差から直し方を記録し、辞書の候補にする）
 │   ├── front-app.ts      # 前面のアプリ（lsappinfo）とウィンドウ名（AX を JXA から）。macOS だけ
@@ -186,6 +189,8 @@ npm run dev
 [kotodama] rescued to history: 18 chars, audio 4.2s   # 録音中に切れた。途中までの文と音声を履歴に残した
 [kotodama] paste skipped: accessibility is not granted, the text is on the clipboard
 [kotodama] retranscribed: 4.2s of audio, 31 chars in 2140ms  # 残した音声を文字起こしし直した
+[kotodama] voice fix mode: 18 chars to fix             # 貼った文を声で直す録音を始めた（感動 C）
+[kotodama] voice fix: replaced the last result (19 chars)  # 取り消してから直した文を貼った（置き換えなかったときはピルに理由）
 ```
 
 - **committing が出ない** → main が古い / 停止前に API 側エラーで切断
@@ -517,6 +522,40 @@ npm run dev
 - 本物の `safeStorage` で履歴が読み書きできるか（API キーで使っているので動く見込み）
 - 「最後の結果をもう一度貼る」で、350ms より長く修飾キーを押していたときに、別の操作にならないか
 
+### 貼ったあとに声で直す（感動 C の試作。2026-12-15 実装済み・実機確認待ち）
+
+[usability-roadmap](./usability-roadmap/README.md) の感動 C（[04-delight-ideas.md](./usability-roadmap/04-delight-ideas.md)）。声で入力して貼ったあと、選択しなくても「やっぱり 4 時」「もっと短く」と話せば、今貼った文が直る。続けて何度でも直せる。04 で「試して決める」としていた始め方は、ユーザーと相談して「貼った直後の Control 1 回 ＋ 任意のホットキー」にした。貼るたびにピルへ案内は出さない（設定画面の説明だけ）。
+
+| 項目 | 実装内容 |
+| --- | --- |
+| **直す相手** | 新規 [`voice-fix.ts`](../src/main/voice-fix.ts) の `rememberResult()`。録音で貼った文・トレイやホットキーで履歴から貼った文・直した文を覚え、貼った直後の前面のアプリ（pid）も持つ。選択範囲の書き換え（音声編集）の結果と、貼れなかった文（許可がない）は、直せるが置き換えない印を付けて覚える |
+| **始め方** | macOS で Control ダブルタップが ON のとき、貼ってからほかの操作をする前（1 分以内）に Control を 1 回押す。2 回目を待つので 0.4 秒遅れて始まる。Control を押している間にほかのキー（Shift も）を押したら 1 回押しに数えない。ほかに任意のホットキー（`AppConfig.fixHotkey`、既定は空）。ホットキーは期限なしで、録音中に押すと止める。直す相手がない・OFF のときはピルで知らせる。[`global-keys.ts`](../src/main/global-keys.ts) の `setSingleTapHandler()`、[`hotkeys.ts`](../src/main/hotkeys.ts) の `fixTap` / `startFix` |
+| **直すモードの録音** | [`recording.ts`](../src/main/recording.ts) の `startFixRecording(text)`。選択の検出（Cmd+C）をせず、覚えた文を `editOriginalText` に入れる。`RecordingMode` に `fix` を足した。ピルは「直す内容を聞き取り中」「直しています…」と「直す文: 先頭 24 文字」。録音中のコピーとプロジェクトのファイル名は使わない |
+| **直す指示** | [`voice-edit.ts`](../src/main/voice-edit.ts) の `applyVoiceEdit(..., 'last')`。音声編集とは別の system prompt（`FIX_SYSTEM_PROMPT`）。一部の訂正（「3 時じゃなくて 4 時」）は該当する所だけ直す、編集の指示（「もっと短く」）は全体を書き換える、迷ったら変更を最小にする。音声編集の prompt は変えていない |
+| **置き換え** | `deliverFix()`。置き換えてよいときだけ Cmd+Z を送り、80ms 待ってから直した文を貼る。直した文は次に直す相手になる（続けて Control 1 回で直せる） |
+| **置き換えてよいか** | 貼ってからほかのキー・クリックがない、前面のアプリ（pid）が貼ったときと同じ、ターミナルではない（Terminal・iTerm2・Warp・kitty・WezTerm・Alacritty・Ghostty・Hyper・Rio・Tabby）、アクセシビリティの許可がある、キーを見張れている、の全部。満たさなければ直した文をクリップボードに入れ、ピルに「直した文をクリップボードに入れました。⌘V で貼れます（理由）」。Windows は前面のアプリが分からず、ターミナルで Ctrl+Z を送ると動いているプログラムが止まるので、いつもクリップボード |
+| **ほかの操作の見張り** | `global-keys.ts` の `setActivityListener()`。uiohook の keydown（修飾キーだけの押下は除く）と mousedown。スクロールとマウスの移動は数えない。kotodama のホットキー 3 つ（[`key-match.ts`](../src/main/key-match.ts) で書き方を打鍵に直して照らし合わせる。読めない書き方は数える側）、録音中と後始末から 0.5 秒の Escape、kotodama が 0.3 秒以内に送った Cmd+V / Cmd+Z / Cmd+C（[`keyboard.ts`](../src/main/keyboard.ts) の `wasSentByKotodama()`）は数えない。新しい録音を始めたら置き換えない。キーの中身は照らし合わせにだけ使い、記録もログにも出さない |
+| **キーの見張りの動かし方** | フックは、Control ダブルタップか「声で直す」（macOS）のどちらかが ON の間だけ動かす。ダブルタップが OFF でも、声で直すために動く。`applyKeyHook()` が設定に合わせる。権限の確認（[`permissions.ts`](../src/main/permissions.ts)）も両方を見る |
+| **失敗したとき** | 指示が欠けた（区切りの失敗・時間切れ）・AI が直せなかった・Esc で中断したときは、貼った文に触らない。録音中に切れたときは、指示と音声だけ履歴に残す（指示を貼れる文にはしない） |
+| **履歴と計測** | 履歴は `mode: 'fix'`（画面に「声で直した」）、生の文が指示、文が直した文。置き換えなかったときは「貼れず（クリップボードへ）」と理由。`latency.jsonl` に `mode=fix`、`fixReplaced`、`fixBlocked`（置き換えなかった理由の印） |
+| **設定** | `AppConfig.voiceFix`（既定 `true`。始めるのは利用者の操作だけなので ON にした）。設定の「AI補正」→「音声編集」に「貼ったあとに、声で直す（試作）」。「ホットキー」に「直前の結果を声で直す（試作）」（ほかのホットキーと同じキーは保存時に止める） |
+
+**確かめたこと**
+
+- `npm run typecheck` と `npm run build` が通る
+- キーの見張り・ホットキー・声で直す部分を、uiohook と nut.js（キー送出）だけ偽物にして動かした（54 項目、すべて期待どおり）。偽の nut.js は、本物と同じく送ったキーを少し遅れて見張りにも届ける。Control 1 回で 0.4 秒後に始まる・2 回ならいつもの録音・Control+Shift は数えない、取り消し → 貼り付けの順、送ったキーで古くならない・続けて直せる、クリック・文字キー・利用者の Cmd+V で置き換えない、kotodama のホットキーと録音中の Escape は数えない、前面のアプリが変わった・ターミナル・アプリが分からない・許可がない・見張れない・選択の書き換え・貼れなかった文、新しい録音のあと、1 分の期限、ホットキーの重なりと戻し方、OFF・ダブルタップ OFF のときの動き
+- Windows 向けに組んでも確かめた（5 項目）。Alt+Ctrl はこれまでどおり、見張らない、Ctrl+Z は送らずクリップボード
+- 録音の流れを偽物の接続で、直すモードを中心に 11 場面動かした（27 項目）。選択を調べない、AI に直前の文と指示を渡す、届けた文・履歴・計測ログ・ピル、置き換えられないとき、AI の失敗、指示の欠け、録音中の切断、キー送出の失敗、無言、Esc。ログに文の中身が出ない。前からの 13 場面（35 項目）と履歴の操作（23 項目）、履歴の保存（30 項目）も通る
+- ピル（直すモード・置き換えなかった知らせ）、設定の「AI補正」「ホットキー」、履歴の「声で直した」を画面写しで見た。同じキー・無効なキーで保存を止める、ON/OFF とキーの保存
+
+**未確認**
+
+- 本物のアプリで、Cmd+Z 1 回で貼った文がちょうど消えるか（VS Code・Claude Code の VS Code 拡張・Chrome・Slack）。消えずに直した文が後ろに足されたり、別の文まで消えたりしないか
+- VS Code のターミナル（Claude Code の端末版など）。前面のアプリは VS Code なので置き換えようとするが、取り消しが効かず、直した文が後ろに足される見込み
+- 本物の uiohook で、kotodama が送った Cmd+V・Cmd+Z の知らせがどれくらい遅れて届くか（0.3 秒以内として数えない）。globalShortcut で登録したキーも見張りに届くか（届かなくても困らない）
+- 「やっぱり 4 時」「もっと短く」「英語にして」で、AI が期待どおりに直すか。一部の訂正で、関係ない所まで変えないか
+- Control 1 回が自然か。ゆっくりした 2 回押し（0.4 秒より間が空く）で、直す録音が始まってすぐ止まることがある
+
 ### UX
 
 - **delta プレビューの精度**: 現状は delta を連結表示。確定前テキストの扱い（差分更新 vs 全文置換）は API イベント次第で要調整
@@ -594,6 +633,8 @@ const REALTIME_URL = 'wss://api.openai.com/v1/realtime?intent=transcription'
    - 接続/STT → `src/main/realtime.ts`
    - 録音ライフサイクル → `src/main/recording.ts`（`startRecording` / `stopRecording` / `teardownSession`）
    - 音声編集モード → `src/main/selection.ts`（選択検出）, `src/main/voice-edit.ts`（書き換え）, `recording.ts` の `editOriginalText` 分岐
+   - 貼ったあとに声で直す → `src/main/voice-fix.ts`（直す相手・置き換えてよいか・取り消して貼る）, `src/main/global-keys.ts`（Control 1 回・ほかの操作の見張り）, `recording.ts` の `startFixRecording`
+   - 結果の履歴・失敗した録音の音声 → `src/main/history.ts`, `src/main/history-actions.ts`, `src/main/recovery.ts`
    - 音声 → `src/renderer/src/audio.ts`, `pcm-worklet.js`
    - UI → `src/renderer/src/App.tsx`
    - IPC/型 → `src/shared/ipc.ts`

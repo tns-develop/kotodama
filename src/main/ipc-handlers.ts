@@ -8,7 +8,13 @@ import {
   failSessionWithAudioError,
   handleLongRecordingResponse
 } from './recording'
-import { applyDoubleControl, getActiveHotkey, getActivePasteLastHotkey, registerHotkeys } from './hotkeys'
+import {
+  applyKeyHook,
+  getActiveFixHotkey,
+  getActiveHotkey,
+  getActivePasteLastHotkey,
+  registerHotkeys
+} from './hotkeys'
 import { clearLearning, dismissLearned, forgetLearnedCovered, learningSummary } from './term-learning'
 import { inspectProjectFolder } from './project-terms'
 import { clearHistory, configureHistory, deleteHistory, historyPayload } from './history'
@@ -60,7 +66,7 @@ export function registerIpcHandlers(): void {
     let merged = saveConfig(partial)
 
     // ホットキー文字列を OS グローバルショートカットとして再登録
-    const { hotkeyOk, pasteLastOk } = registerHotkeys(merged.hotkey, merged.pasteLastHotkey)
+    const { hotkeyOk, pasteLastOk, fixOk } = registerHotkeys(merged.hotkey, merged.pasteLastHotkey, merged.fixHotkey)
     const activeHotkey = getActiveHotkey()
     // 登録失敗時は直前の有効キーへロールバック（activeHotkey が空文字でも有効＝Windows デフォルト）
     if (!hotkeyOk && merged.hotkey.trim() !== activeHotkey) {
@@ -70,10 +76,14 @@ export function registerIpcHandlers(): void {
     if (!pasteLastOk && merged.pasteLastHotkey.trim() !== activePasteLast) {
       merged = saveConfig({ pasteLastHotkey: activePasteLast })
     }
+    const activeFix = getActiveFixHotkey()
+    if (!fixOk && merged.fixHotkey.trim() !== activeFix) {
+      merged = saveConfig({ fixHotkey: activeFix })
+    }
     // 「履歴を残す」を OFF にしたら、保存済みの履歴と音声をディスクから消す（メモリには残す）
     configureHistory(merged)
 
-    applyDoubleControl(merged.doubleControl)
+    applyKeyHook(merged)
     reportHookState()
     // 候補を辞書に入れて保存したら、その直し方はもう数えない（辞書を消しても、また直されたら候補に戻る）
     forgetLearnedCovered(merged.dictionary)
@@ -81,7 +91,7 @@ export function registerIpcHandlers(): void {
       void runMacPermissionOnboarding()
     }
 
-    return { config: merged, hotkeyOk, pasteLastHotkeyOk: pasteLastOk }
+    return { config: merged, hotkeyOk, pasteLastHotkeyOk: pasteLastOk, fixHotkeyOk: fixOk }
   })
 
   // --- 結果の履歴（補強 4）と、残した音声の文字起こしし直し（補強 1） ---

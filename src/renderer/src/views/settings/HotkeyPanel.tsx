@@ -117,6 +117,20 @@ export function HotkeyPanel({ config, update }: ConfigPanelProps) {
           onChange={(v) => update('pasteLastHotkey', v)}
         />
       </SettingGroup>
+
+      <SettingGroup title="直前の結果を声で直す（試作）">
+        <HotkeyField
+          label="ホットキー（任意）"
+          description={
+            isWin
+              ? '押すと、直前に貼った文を直す録音を始めます。もう一度押すと止めます。空欄なら使いません。直した文はクリップボードに入れます。'
+              : '押すと、直前に貼った文を直す録音を始めます。もう一度押すと止めます。空欄なら使いません。Control ダブルタップが ON なら、貼った直後の Control 1 回でも始められます（「AI補正」→「音声編集」）。'
+          }
+          value={config.fixHotkey}
+          placeholder={isWin ? '例: Ctrl+Alt+E' : '例: CommandOrControl+Alt+E'}
+          onChange={(v) => update('fixHotkey', v)}
+        />
+      </SettingGroup>
     </>
   )
 }
