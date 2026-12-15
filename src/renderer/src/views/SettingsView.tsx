@@ -9,6 +9,7 @@ import { isValidAccelerator } from '../lib/accelerator'
 import { listAudioInputDevices, type AudioInputDevice } from '../lib/audio-devices'
 import { CategoryIcon, type CategoryIconName } from './settings/controls'
 import { CorrectionPanel } from './settings/CorrectionPanel'
+import { DictionaryPanel } from './settings/DictionaryPanel'
 import { GeneralPanel } from './settings/GeneralPanel'
 import { HotkeyPanel } from './settings/HotkeyPanel'
 import { PermissionsPanel, permissionsNeedAttention } from './settings/PermissionsPanel'
@@ -33,12 +34,16 @@ const CATEGORIES: ReadonlyArray<{ id: Category; label: string; macOnly?: boolean
   { id: 'general', label: '一般' },
   { id: 'speech', label: '音声認識' },
   { id: 'correction', label: 'AI補正' },
+  { id: 'dictionary', label: '辞書' },
   { id: 'hotkey', label: 'ホットキー' },
   { id: 'permissions', label: '権限', macOnly: true }
 ]
 
+/** 辞書のような配列は中身で比べる（編集して元に戻したら「未保存の変更」を消すため） */
 function isSameConfig(a: AppConfig, b: AppConfig): boolean {
-  return (Object.keys(a) as Array<keyof AppConfig>).every((key) => a[key] === b[key])
+  return (Object.keys(a) as Array<keyof AppConfig>).every(
+    (key) => a[key] === b[key] || JSON.stringify(a[key]) === JSON.stringify(b[key])
+  )
 }
 
 export function SettingsView() {
@@ -164,8 +169,10 @@ export function SettingsView() {
         llmCorrection: config.llmCorrection,
         correctionModel: config.correctionModel,
         correctionWait: config.correctionWait,
+        correctionLevel: config.correctionLevel,
         llmPriority: config.llmPriority,
         correctionCustomPrompt: config.correctionCustomPrompt.trim(),
+        dictionary: config.dictionary,
         doubleControl: config.doubleControl,
         soundEnabled: config.soundEnabled,
         microphoneDeviceId: config.microphoneDeviceId,
@@ -186,11 +193,12 @@ export function SettingsView() {
     }
   }
 
+  /** 辞書は API キーと同じく利用者のデータなので残す */
   const onReset = (): void => {
     const defaults = getDefaultConfig(window.api.platform)
-    setConfig({ ...defaults })
+    setConfig({ ...defaults, dictionary: config.dictionary })
     void refreshMacPermissions()
-    setMessage('すべて初期値に戻しました（未保存）', 'info', RESULT_MESSAGE_MS)
+    setMessage('すべて初期値に戻しました（辞書と API キーはそのまま。未保存）', 'info', RESULT_MESSAGE_MS)
   }
 
   const isMac = window.api.platform === 'darwin'
@@ -241,6 +249,7 @@ export function SettingsView() {
           <SpeechPanel config={config} update={update} audioDevices={audioDevices} />
         )}
         {category === 'correction' && <CorrectionPanel config={config} update={update} />}
+        {category === 'dictionary' && <DictionaryPanel config={config} update={update} />}
         {category === 'hotkey' && <HotkeyPanel config={config} update={update} />}
         {category === 'permissions' && (
           <PermissionsPanel

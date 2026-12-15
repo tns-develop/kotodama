@@ -1,3 +1,5 @@
+import { DICTIONARY_MAX_ENTRIES, DictionaryEntry, hasForbiddenChars } from './dictionary'
+
 /** 既存 config の STT を一度だけ新既定へ寄せるための世代。saveConfig が落とさないよう AppConfig にも載せる。 */
 export const MODEL_CATALOG_REV = 1
 
@@ -43,6 +45,45 @@ export function sttLanguageFields(
 ): { language: string } | { languages: string[] } {
   if (model === 'gpt-realtime-whisper') return { language }
   return { languages: [language] }
+}
+
+/**
+ * 文字起こしのヒント（keywords）を受け付けると公式に書かれているモデル（gpt-transcribe と gpt-live-transcribe。
+ * gpt-transcribe は選択肢にない）。gpt-realtime-whisper は対応が書かれていない。
+ * 受け付けないモデルに送るとセッションの設定ごと拒否されるおそれがあるので、許可リストで持つ
+ */
+const STT_KEYWORD_MODELS: ReadonlySet<string> = new Set(['gpt-live-transcribe'])
+
+/** keywords の語数の上限。公式に記載がないので、辞書の上限と同じにしている（要計測） */
+export const STT_KEYWORDS_MAX = DICTIONARY_MAX_ENTRIES
+
+export function sttSupportsKeywords(model: string): boolean {
+  return STT_KEYWORD_MODELS.has(model)
+}
+
+/**
+ * 辞書の表記のうち、文字起こしのヒントとして送る語。対応していないモデルでは空。
+ * 辞書は登録時に検査しているが、API が拒否する文字（< > 改行）はここでも除く。
+ */
+export function sttKeywords(model: string, entries: readonly DictionaryEntry[]): string[] {
+  if (!sttSupportsKeywords(model)) return []
+  const keywords: string[] = []
+  for (const entry of entries) {
+    if (keywords.length >= STT_KEYWORDS_MAX) break
+    const term = entry.term.trim()
+    if (!term || hasForbiddenChars(term) || keywords.includes(term)) continue
+    keywords.push(term)
+  }
+  return keywords
+}
+
+/** session.update の transcription に足す keywords。送る語がなければ何も足さない */
+export function sttKeywordFields(
+  model: string,
+  entries: readonly DictionaryEntry[]
+): { keywords: string[] } | Record<string, never> {
+  const keywords = sttKeywords(model, entries)
+  return keywords.length ? { keywords } : {}
 }
 
 /**

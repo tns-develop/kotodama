@@ -81,7 +81,10 @@ src/
 │       ├── views/settings/         # 設定画面のカテゴリ別パネル、共通部品、CSS
 │       ├── audio.ts      # getUserMedia, AudioContext.resume()
 │       └── pcm-worklet.js
-└── shared/ipc.ts         # IPC チャンネル名・型・DEFAULT_CONFIG
+└── shared/
+    ├── ipc.ts            # IPC チャンネル名・型・DEFAULT_CONFIG
+    ├── models.ts         # STT・補正モデルの一覧、モデルごとの項目の違い（language / keywords）
+    └── dictionary.ts     # 用語辞書の型・上限・検査
 ```
 
 ---
@@ -288,7 +291,7 @@ npm run dev
 
 - プロンプトが長くなった分、`latency.jsonl` の補正の ok / cut の割合が悪化していないか
 - カタカナの一般語（サーバー・ブラウザ）まで英字に変えていないか、技術でない話題の同音異義語を技術用語に寄せすぎていないか
-- STT 側の語彙プロンプト（Realtime の `transcription` への指定）は未対応。`gpt-live-transcribe` が受け付けるか未確認で、拒否されると `session.update` ごと失敗するため
+- STT 側の語彙プロンプト（Realtime の `transcription` への指定）は未対応。`gpt-live-transcribe` が受け付けるか未確認で、拒否されると `session.update` ごと失敗するため → 2026-12-15 に公式ガイドで `gpt-live-transcribe` が `keywords` を受け付けると確認し、用語辞書の表記を送るようにした（下の「用語辞書と整える強さ」）
 
 ### LLM 補正の待ち方の設定（2026-12-14 実装済み・実機確認待ち）
 
@@ -321,13 +324,45 @@ npm run dev
 
 | 項目 | 実装内容 |
 | --- | --- |
-| **カテゴリ** | 一般（API キー・効果音）/ 音声認識（マイク・モデル・言語・delay）/ AI補正（文脈補正・音声編集・両者の共通設定）/ ホットキー / 権限（macOS のみ）。一覧は [`SettingsView.tsx`](../src/renderer/src/views/SettingsView.tsx) の `CATEGORIES`、中身は `views/settings/*Panel.tsx` |
+| **カテゴリ** | 一般（API キー・効果音）/ 音声認識（マイク・モデル・言語・delay）/ AI補正（文脈補正・音声編集・両者の共通設定）/ 辞書（2026-12-15 追加）/ ホットキー / 権限（macOS のみ）。一覧は [`SettingsView.tsx`](../src/renderer/src/views/SettingsView.tsx) の `CATEGORIES`、中身は `views/settings/*Panel.tsx` |
 | **項目の足し方** | 該当パネルに `SwitchRow` / `SelectRow` / `SettingRow`（[`controls.tsx`](../src/renderer/src/views/settings/controls.tsx)）を足し、`onSave` の `setConfig` に渡す項目にも加える（加え忘れると保存されない） |
 | **保存** | 従来どおり「保存」を押すまで反映しない。他カテゴリの変更は見えないので、最後に保存した内容と違えばフッターに「未保存の変更があります」を出す。「すべて初期値に戻す」は全カテゴリが対象（API キーは対象外） |
 | **気づかせる表示** | API キー未設定なら「一般」、権限の不足や再起動待ちがあれば「権限」に点を出す。ホットキーのエラーは「ホットキー」へ切り替えて見せる |
 | **キー録音** | 状態は `HotkeyPanel` が持つ。カテゴリを切り替えるとパネルごと外れて録音も止まる。録音中の ESC は `preventDefault` で消費し、`SettingsView` 側は `defaultPrevented` を見て閉じない |
 | **見た目** | 設定専用の CSS は `views/settings/settings.css`。色は `light-dark()` の変数で持つ。CSP で `data:` の画像が使えないので、アイコンは SVG を直接描く |
 | **ウィンドウ** | 720×620、最小 640×440。縦横ともリサイズ可 |
+
+### 用語辞書と整える強さ（2026-12-15 実装済み・実機確認待ち）
+
+[usability-roadmap](./usability-roadmap/README.md) の補強 2「用語辞書」と補強 3「フィラーと言い直しの整理」（詳細は [03-proposals.md](./usability-roadmap/03-proposals.md)）。
+
+| 項目 | 実装内容 |
+| --- | --- |
+| **辞書のデータ** | `AppConfig.dictionary: DictionaryEntry[]`（既定 `[]`）。1 件は `{ term, misspellings, source }`（書きたい表記 / 誤りやすい書き方 / 語の入口）。型・上限・検査は [`shared/dictionary.ts`](../src/shared/dictionary.ts)。`source` は `manual`（手動）/ `learned`（学習して承認した語、感動 E）/ `project`（プロジェクトから集めた語、感動 D）で、今は `manual` だけ。`project` の語は config に保存せず、録音開始時に足す想定 |
+| **辞書をまとめる場所** | [`recording.ts`](../src/main/recording.ts) の `startRecording()` の 1 か所。ここで決めた配列を STT・置換・補正・音声編集に渡す。感動 D・E の語はここで足す |
+| **上限と検査** | 100 件、1 語 40 文字、誤りやすい書き方は 1 件 5 個まで・それぞれ 2 文字以上（1 文字の置換は文を壊す）。`<` `>` 改行は受け付けない（keywords にあると API がセッションの設定ごと拒否する）。表記と誤りやすい書き方の重複は、英字の大文字小文字を区別せずに弾く。登録時（設定画面の `entryError()`）と `loadConfig()`（`sanitizeDictionary()`。手で編集した config.json の不正な語を落とす）で同じ検査を使う |
+| **文字起こしのヒント** | `sttKeywordFields()`（[`models.ts`](../src/shared/models.ts)、`sttLanguageFields()` と同じ形）が `session.update` の `audio.input.transcription.keywords` に表記を入れる。対応モデルは許可リストで持ち、今は `gpt-live-transcribe` だけ。`gpt-realtime-whisper` には送らない（公式に対応の記載がない）。送る直前にも `<` `>` 改行を除く。ログは接続時に `connecting: ... keywords=N`、`session.updated` を受けたら応答に載っている数を `session updated: keywords=N` |
+| **確実な置換** | `applyRuleDictionary(text, dictionary)`（[`post-process.ts`](../src/main/post-process.ts)）。組み込みの 4 件のあとに「誤りやすい書き方 → 表記」をかける。全部の書き方を長い順に 1 本の正規表現にまとめて 1 回で置換する（置換結果がまた置換される連鎖と、短い語が長い語の一部を先に壊すのを防ぐ）。英字は大文字小文字を区別せず、英数字・`_` の語の途中では置き換えない。区間の確定時にかかるので、LLM 補正が OFF でも打ち切られても効く。ピルの表示も確定した区間は置換後の文にした。音声編集の指示文にはかけない（「クベじゃなくて kube」の意味が変わるため） |
+| **用語集** | `withCustomRules(base, customPrompt, dictionary)` が system prompt の末尾に【用語集】（`- kube（クベ、キューブ）`）を付ける。並びは「固定部分 → 追加ルール → 用語集」で、変わりやすい部分ほど後ろ。録音ごとに変わる語（感動 D）を足すときはさらに後ろに置く。表記補正と音声編集の両方で使う |
+| **整える強さ** | `AppConfig.correctionLevel: 'notation' \| 'fillers' \| 'rewrite'`（表記だけ / フィラー除去 / 文を整える。既定 `notation`）。`post-process.ts` の `LEVEL_RULES` が、強さごとに【修正すべきこと】の末尾に足す項目と【してはいけないこと】を持つ。**`notation` の prompt は変更前の `SYSTEM_PROMPT` と 1 文字も同じ**（esbuild で書き出して比べた）。強さは設定でまれにしか変わらないので、強さごとに先頭からの文は固定される。フィラーはルール辞書では消さない（「あの」は指示語にもなる）。prompt の例文は、設定画面の例と確認用の例文とは別にした（例文の丸写しで通っても確認にならないため）。音声編集には関係しない |
+| **設定画面** | カテゴリ「辞書」（[`DictionaryPanel.tsx`](../src/renderer/src/views/settings/DictionaryPanel.tsx)）: 追加欄（Enter で追加。日本語変換を確定する Enter では追加しない）、一覧（編集・削除。編集中の ESC は設定画面を閉じずに編集だけやめる）、まとめて追加（1 行 1 語、`,` `、` タブ区切り。通らなかった行はエラー文と一緒に欄に残す）。「AI補正」の「文脈補正」に「整える強さ」（LLM 補正が OFF のときは無効表示）。辞書の変更も「保存」で反映する。「すべて初期値に戻す」は辞書を残す。`isSameConfig()` は配列を中身で比べるようにした。追加ルールの入力例から「くべ → kube」を外し、決まった語は辞書で登録するよう説明を足した |
+| **計測** | `latency.jsonl` に `keywords`（送った語数。0 でも書くので、この項目の有無で実装の前後を分けられる）、`dictTerms`（用語集の語数。LLM を使うときだけ）、`level`（ディクテーションで LLM 補正 ON のときだけ）を足した |
+
+**確かめたこと**
+
+- `npm run typecheck` と `npm run build` が通る（自動テストはない）
+- esbuild で書き出した関数に例文を通し、置換（連鎖しない・長い語が先・英字の境界と大文字小文字・正規表現の記号を含む語）、検査、まとめて追加、`sanitizeDictionary()`、keywords の組み立て（whisper には送らない）、用語集の位置、37 項目がすべて期待どおり
+- 実装前の待ち時間の基準値（`latency.jsonl` のディクテーション・品質優先 21 回、Luna (low)・Priority ON）: total p50 1405ms / p90 2711ms、補正 1 回 p50 1219ms / p90 2492ms（63 回、打ち切り 0）
+
+**未確認・要計測**
+
+- keywords の語数・1 語の長さの上限（公式に記載なし）。音声を送らずに session.update だけを 10〜1000 語で送れば、拒否される語数は調べられる（API キーが要るので未実施）。上限が 100 語より小さければ `STT_KEYWORDS_MAX`（models.ts）を下げる
+- 日本語の音声で、英字の keywords がどれだけ効くか（誤りやすい書き方を登録せず、LLM 補正 OFF で比べる）
+- keywords を送っても `session error` にならないか、`session updated: keywords=N` の数が送った数と同じか（実機）
+- 強さごとの結果。「えーと、明日の、なんだろう、レビューは 2 時、いや 3 時からで」が、フィラー除去で「明日のレビューは 2 時、いや 3 時からで」、文を整えるで「明日のレビューは 3 時からです」になるか。文を整えるで、区間の末尾の言いさし（〜で）を「途中で切れている」と見て整えないことがないか
+- 補正は区間ごとなので、間を空けた前後をまたぐ言い直しは直らない（仕様）。困るようなら全文をもう一度整える案を検討する（待ち時間が延びる）
+- 強さ・用語集で prompt が長くなった分（フィラー除去で +246 文字、文を整えるで +301 文字）、補正の待ち時間が延びていないか。`latency.jsonl` の `level` と `dictTerms` で分けて、上の基準値と比べる
+- 誤りやすい書き方の置換が、意図しない所を書き換えていないか（例: 一般語のカタカナを誤りやすい書き方に登録した場合）
 
 ### UX
 
@@ -377,7 +412,8 @@ const REALTIME_URL = 'wss://api.openai.com/v1/realtime?intent=transcription'
         transcription: {
           model: 'gpt-realtime-whisper',
           language: 'ja',  // 任意
-          delay: 'minimal' // minimal|low|medium|high|xhigh
+          delay: 'minimal', // minimal|low|medium|high|xhigh
+          keywords: ['kube', 'Supabase'] // 任意。用語辞書の表記。gpt-live-transcribe のときだけ送る（< > 改行を含むと設定ごと拒否）
         },
         turn_detection: null // gpt-live-transcribe は turn_detection 非対応
       }

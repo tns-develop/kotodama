@@ -2,6 +2,7 @@ import { app, safeStorage } from 'electron'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { AppConfig, getDefaultConfig } from '@shared/ipc'
+import { sanitizeDictionary } from '@shared/dictionary'
 
 function apiKeyPath(): string {
   return join(app.getPath('userData'), 'apikey.bin')
@@ -41,6 +42,8 @@ export function loadConfig(): AppConfig {
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf-8')) as Partial<AppConfig>
     const merged = { ...defaults, ...parsed }
+    // 手で編集した config.json の不正な語（API がセッションごと拒否する文字など）を使わないよう落とす
+    merged.dictionary = sanitizeDictionary(merged.dictionary)
     // 判定は保存ファイル側。マージ後だと defaults の rev で寄せ済みに見える。
     if (parsed.modelCatalogRev == null) {
       merged.model = defaults.model

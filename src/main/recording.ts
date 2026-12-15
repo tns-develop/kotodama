@@ -12,6 +12,8 @@ import {
   RecordingState,
   RecordingStatePayload
 } from '@shared/ipc'
+import type { DictionaryEntry } from '@shared/dictionary'
+import { sttKeywords } from '@shared/models'
 import { loadApiKey, loadConfig } from './store'
 import { createSttAdapter, SttSession } from './realtime'
 import { injectText } from './text-injector'
@@ -265,7 +267,14 @@ async function startRecording(): Promise<void> {
   globalShortcut.register('Escape', () => cancelRecording())
   setState('connecting')
   showOverlay()
-  console.log(`[kotodama] connecting: model=${config.model}, lang=${config.language || 'auto'}, delay=${config.delay}`)
+
+  // このセッションの用語辞書。文字起こしのヒント・置換・補正・音声編集に同じものを渡す。
+  // 語の入口が増えたら（プロジェクトの語・学習した語）、ここで足す
+  const dictionary: readonly DictionaryEntry[] = config.dictionary
+  const keywordCount = sttKeywords(config.model, dictionary).length
+  console.log(
+    `[kotodama] connecting: model=${config.model}, lang=${config.language || 'auto'}, delay=${config.delay}, keywords=${keywordCount}`
+  )
 
   // teardown で editOriginalText がクリアされても書き換えを完了できるよう、
   // config/apiKey と同様にこのセッションの値をローカルへ固定する
@@ -284,12 +293,17 @@ async function startRecording(): Promise<void> {
     delay: config.delay,
     model: usesLlm ? config.correctionModel : undefined,
     priority: usesLlm ? config.llmPriority : undefined,
-    wait: correct ? config.correctionWait : undefined
+    wait: correct ? config.correctionWait : undefined,
+    level: correct ? config.correctionLevel : undefined,
+    // 辞書の語数が待ち時間や誤認識に効いていないかを見るため
+    keywords: keywordCount,
+    dictTerms: usesLlm ? dictionary.length : undefined
   })
   const sessionPipeline = new TranscriptPipeline({
     config,
     apiKey,
     correct,
+    dictionary,
     trace: sessionTrace,
     onDisplayText: (text) => broadcast(IPC.transcriptText, text)
   })
@@ -297,7 +311,7 @@ async function startRecording(): Promise<void> {
   pipeline = sessionPipeline
 
   const adapter = createSttAdapter(config.model)
-  const session = adapter.connect(apiKey, config, {
+  const session = adapter.connect(apiKey, config, dictionary, {
     onOpen: () => {
       // 録音状態への切り替えとマイク起動は接続を待たない（下の firstPcmHandler / sendToggle）。
       // ここでは貯めていた音声が送られ始めるだけ
@@ -332,7 +346,16 @@ async function startRecording(): Promise<void> {
 
   // 停止後の後半（commit → 確定待ち → 補正 → 貼り付け）はこのセッションの値で実行する
   sessionFinisher = () =>
-    finishSession(session, sessionPipeline, sessionTrace, editOriginal, config, apiKey, usesLlm)
+    finishSession(
+      session,
+      sessionPipeline,
+      sessionTrace,
+      editOriginal,
+      config,
+      apiKey,
+      usesLlm,
+      dictionary
+    )
 }
 
 async function stopRecording(): Promise<void> {
@@ -393,7 +416,8 @@ async function finishSession(
   editOriginal: string | null,
   config: AppConfig,
   apiKey: string,
-  usesLlm: boolean
+  usesLlm: boolean,
+  dictionary: readonly DictionaryEntry[]
 ): Promise<void> {
   sessionTrace.mark('audioEnd')
   sessionTrace.setMeta({ audio: `${(appendedBytes / PCM_BYTES_PER_SEC).toFixed(1)}s` })
@@ -440,14 +464,7 @@ async function finishSession(
         return
       }
       const endEdit = sessionTrace.startCorrection()
-      const result = await applyVoiceEdit(
-        editOriginal,
-        instruction,
-        apiKey,
-        config.correctionModel,
-        config.llmPriority,
-        config.correctionCustomPrompt
-      )
+      const result = await applyVoiceEdit(editOriginal, instruction, apiKey, config, dictionary)
       const edited = result?.content ?? null
       endEdit(edited ? 'ok' : 'failed', result?.serviceTier)
       sessionTrace.mark('llmDone')

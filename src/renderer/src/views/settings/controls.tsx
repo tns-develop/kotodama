@@ -30,6 +30,7 @@ export function SettingRow({
   description,
   stacked = false,
   disabled = false,
+  active = false,
   as: Tag = 'label',
   children
 }: {
@@ -38,13 +39,16 @@ export function SettingRow({
   description?: ReactNode
   stacked?: boolean
   disabled?: boolean
+  /** 編集中の行など、いま操作している行を目立たせる */
+  active?: boolean
   as?: 'label' | 'div'
   children: ReactNode
 }) {
   const className = [
     'setting-row',
     stacked && 'setting-row--stacked',
-    disabled && 'setting-row--disabled'
+    disabled && 'setting-row--disabled',
+    active && 'setting-row--active'
   ]
     .filter(Boolean)
     .join(' ')
@@ -143,6 +147,12 @@ const ICON_PATHS = {
   ),
   correction: (
     <path d="M7 2.5 8.4 6.1 12 7.5 8.4 8.9 7 12.5 5.6 8.9 2 7.5l3.6-1.4ZM12.5 10.5v3M11 12h3M12.5 2v2M11.5 3h2" />
+  ),
+  dictionary: (
+    <>
+      <path d="M12.25 1.75v12.5h-8a1.5 1.5 0 0 1-1.5-1.5v-9.5a1.5 1.5 0 0 1 1.5-1.5Z" />
+      <path d="M2.75 12.75a1.5 1.5 0 0 1 1.5-1.5h8M6 4.75h3.75M6 7.25h2.5" />
+    </>
   ),
   hotkey: (
     <>

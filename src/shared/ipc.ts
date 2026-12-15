@@ -1,3 +1,4 @@
+import type { DictionaryEntry } from './dictionary'
 import { DEFAULT_CORRECTION_MODEL, DEFAULT_STT_MODEL, MODEL_CATALOG_REV } from './models'
 
 export const IPC = {
@@ -48,6 +49,13 @@ export type KotodamaPlatform =
  */
 export type CorrectionWait = 'quality' | 'fast'
 
+/**
+ * LLM 補正でどこまで整えるか。
+ * notation = 表記だけ直す（話し言葉はそのまま）/ fillers = フィラーと言いよどみの繰り返しも消す /
+ * rewrite = 言い直しを整理し、読みやすい書き言葉の文にする
+ */
+export type CorrectionLevel = 'notation' | 'fillers' | 'rewrite'
+
 export interface AppConfig {
   /** ストリーミングSTTモデル。差し替え可能にするため設定で保持 */
   model: string
@@ -63,10 +71,17 @@ export interface AppConfig {
   correctionModel: string
   /** 停止後に表記補正の完了をどこまで待つか。既定 quality（音声編集モードには関係しない） */
   correctionWait: CorrectionWait
+  /** 表記補正の整える強さ。既定 notation（表記だけ）。音声編集モードには関係しない */
+  correctionLevel: CorrectionLevel
   /** 表記補正・音声編集で Priority 処理（service_tier: priority）を使うか。速いが料金増。既定 false */
   llmPriority: boolean
   /** 表記補正・音声編集の system prompt 末尾に付ける追加ルール（用語・表記の好み）。空なら付けない */
   correctionCustomPrompt: string
+  /**
+   * 用語辞書。文字起こしのヒント・確実な置換・LLM 補正と音声編集の用語集に使う。
+   * 「すべて初期値に戻す」の対象外（API キーと同じく利用者のデータとして扱う）
+   */
+  dictionary: DictionaryEntry[]
   /** 既存 STT を新既定へ寄せ済みか。設定UIには出さない */
   modelCatalogRev: number
   /** 修飾キーで録音開始/終了するか（Windows=Alt+Ctrl 1回、他=Control ダブルタップ開始・1回終了 / uiohook） */
@@ -88,8 +103,10 @@ export function getDefaultConfig(platform: KotodamaPlatform): AppConfig {
     llmCorrection: false,
     correctionModel: DEFAULT_CORRECTION_MODEL,
     correctionWait: 'quality',
+    correctionLevel: 'notation',
     llmPriority: false,
     correctionCustomPrompt: '',
+    dictionary: [],
     modelCatalogRev: MODEL_CATALOG_REV,
     doubleControl: true,
     soundEnabled: true,

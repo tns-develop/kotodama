@@ -1,6 +1,8 @@
 /**
  * 音声編集モード（選択テキストを音声指示で書き換える）の LLM 呼び出し。
  */
+import { AppConfig } from '@shared/ipc'
+import type { DictionaryEntry } from '@shared/dictionary'
 import { ChatCompletionResult, requestChatCompletion } from './chat'
 import { withCustomRules } from './post-process'
 
@@ -27,23 +29,25 @@ const SYSTEM_PROMPT = `あなたは「選択されたテキスト」を「音声
  * 選択テキストを音声指示に従って書き換える。失敗時は null。
  * 計測ログに実際の処理区分（Priority が効いたか）を残せるよう、応答の service_tier も返す。
  * 呼び出し側は貼り付けを中止する（選択範囲を壊さないため、元テキストの貼り直しはしない）。
+ *
+ * 用語辞書は system prompt の用語集としてだけ使う。音声指示には置換をかけない
+ * （「クベじゃなくて kube」のような指示が「kube じゃなくて kube」になり、意味が変わるため）。
  */
 export async function applyVoiceEdit(
   original: string,
   instruction: string,
   apiKey: string,
-  model: string,
-  priority: boolean,
-  customPrompt: string
+  config: AppConfig,
+  dictionary: readonly DictionaryEntry[]
 ): Promise<ChatCompletionResult | null> {
   const result = await requestChatCompletion({
-    model,
-    systemPrompt: withCustomRules(SYSTEM_PROMPT, customPrompt),
+    model: config.correctionModel,
+    systemPrompt: withCustomRules(SYSTEM_PROMPT, config.correctionCustomPrompt, dictionary),
     userContent: `【元のテキスト】\n${original}\n\n【音声指示】\n${instruction}`,
     apiKey,
     timeoutMs: VOICE_EDIT_TIMEOUT_MS,
     label: 'voice edit',
-    priority
+    priority: config.llmPriority
   })
   return result
 }

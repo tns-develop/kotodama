@@ -7,6 +7,7 @@
  */
 import { performance } from 'node:perf_hooks'
 import { AppConfig } from '@shared/ipc'
+import type { DictionaryEntry } from '@shared/dictionary'
 import { applyRuleDictionary, correctSegment } from './post-process'
 import { LatencyTrace } from './latency'
 
@@ -36,6 +37,8 @@ export interface PipelineOptions {
   apiKey: string
   /** 区間ごとに LLM 補正をかけるか（ディクテーションかつ LLM 補正 ON のとき） */
   correct: boolean
+  /** このセッションの用語辞書。確定した区間の置換と、LLM 補正の用語集に使う */
+  dictionary: readonly DictionaryEntry[]
   trace: LatencyTrace
   /** オーバーレイに出す全文が変わったときに呼ばれる */
   onDisplayText: (text: string) => void
@@ -109,7 +112,7 @@ export class TranscriptPipeline {
     const seg = this.ensure(itemId)
     seg.committed = true
     seg.raw = text
-    seg.ruled = applyRuleDictionary(text)
+    seg.ruled = applyRuleDictionary(text, this.opts.dictionary)
     if (this.opts.correct && seg.ruled.trim()) this.startCorrection(seg)
     this.emitDisplay()
     this.notify()
@@ -209,13 +212,20 @@ export class TranscriptPipeline {
   }
 
   private startCorrection(seg: Segment): void {
-    const { config, apiKey, trace } = this.opts
+    const { config, apiKey, trace, dictionary } = this.opts
     const controller = new AbortController()
     const end = trace.startCorrection()
     seg.controller = controller
     seg.endCorrection = end
     seg.correctionStartedAt = performance.now()
-    seg.correction = correctSegment(seg.ruled, this.contextBefore(seg), config, apiKey, controller.signal)
+    seg.correction = correctSegment(
+      seg.ruled,
+      this.contextBefore(seg),
+      config,
+      apiKey,
+      controller.signal,
+      dictionary
+    )
       .then((result) => {
         if (result && !controller.signal.aborted) {
           seg.corrected = result.content
@@ -237,8 +247,9 @@ export class TranscriptPipeline {
     return ''
   }
 
+  /** 確定した区間は置換後の文を出す（ピルの表示と貼る文で用語の表記が食い違わないように） */
   private displayText(): string {
-    return joinSegments(this.segments.map((s) => s.raw ?? s.deltas))
+    return joinSegments(this.segments.map((s) => (s.raw !== null ? s.ruled : s.deltas)))
   }
 
   private emitDisplay(): void {

@@ -193,6 +193,78 @@
   opacity: 0.5;
 }
 
+.setting-row--active {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+/* 行の中のボタンだけの行（追加・更新など） */
+.setting-row--actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* カテゴリの先頭の説明 */
+.panel-lead {
+  margin: 0 0 16px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.form-error {
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 11.5px;
+  color: var(--bad);
+}
+
+.form-result {
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--ok);
+}
+
+/* 辞書 */
+.dict-term {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.dict-misspellings {
+  font-weight: 400;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.dict-bulk summary {
+  padding: 11px 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.dict-bulk-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 14px 12px;
+}
+
+.settings .dict-bulk-body textarea {
+  width: auto;
+}
+
+.dict-bulk-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 /* 操作部品 */
 .settings input:not([type='checkbox']),
 .settings textarea,
@@ -318,6 +390,11 @@
 
 .btn--primary:hover {
   background: light-dark(#1d4fc4, #3b7cf0);
+}
+
+.btn--small {
+  padding: 3px 10px;
+  font-size: 12px;
 }
 
 .btn--plain {

@@ -1,6 +1,7 @@
 import WebSocket from 'ws'
 import { AppConfig } from '@shared/ipc'
-import { sttLanguageFields } from '@shared/models'
+import type { DictionaryEntry } from '@shared/dictionary'
+import { sttKeywordFields, sttLanguageFields } from '@shared/models'
 import { SilenceSegmenter, VadStats } from './vad'
 
 export interface SttCallbacks {
@@ -38,7 +39,13 @@ export interface SttSession {
  */
 export interface SttAdapter {
   readonly id: string
-  connect(apiKey: string, config: AppConfig, cb: SttCallbacks): SttSession
+  /** dictionary は文字起こしのヒント（keywords）に使う。対応していないモデルには送らない */
+  connect(
+    apiKey: string,
+    config: AppConfig,
+    dictionary: readonly DictionaryEntry[],
+    cb: SttCallbacks
+  ): SttSession
 }
 
 const REALTIME_URL = 'wss://api.openai.com/v1/realtime?intent=transcription'
@@ -53,7 +60,12 @@ const COMMIT_EMPTY_CODE = 'input_audio_buffer_commit_empty'
 export class GptRealtimeWhisperAdapter implements SttAdapter {
   readonly id = 'gpt-realtime-whisper'
 
-  connect(apiKey: string, config: AppConfig, cb: SttCallbacks): SttSession {
+  connect(
+    apiKey: string,
+    config: AppConfig,
+    dictionary: readonly DictionaryEntry[],
+    cb: SttCallbacks
+  ): SttSession {
     // GA(/v1/realtime) では 'OpenAI-Beta: realtime=v1' を送ると Beta API 扱いになり
     // "The Realtime Beta API is no longer supported" で切断される。GA はヘッダ不要。
     const ws = new WebSocket(REALTIME_URL, {
@@ -100,6 +112,7 @@ export class GptRealtimeWhisperAdapter implements SttAdapter {
       opened = true
       // 現行GA仕様: audio.input.* にネスト。turn_detection=null で手動 commit。
       // gpt-live-transcribe は turn_detection を受け付けないので、区間の区切りもアプリ側で commit する。
+      // keywords（用語辞書の表記）は対応モデルのときだけ足す。< > 改行を含む語があると設定ごと拒否される
       sendJson({
         type: 'session.update',
         session: {
@@ -110,6 +123,7 @@ export class GptRealtimeWhisperAdapter implements SttAdapter {
               transcription: {
                 model: config.model,
                 ...(config.language ? sttLanguageFields(config.model, config.language) : {}),
+                ...sttKeywordFields(config.model, dictionary),
                 delay: config.delay
               },
               turn_detection: null
@@ -135,6 +149,7 @@ export class GptRealtimeWhisperAdapter implements SttAdapter {
         delta?: string
         transcript?: string
         error?: { message?: string; code?: string }
+        session?: { audio?: { input?: { transcription?: { keywords?: unknown } } } }
       }
       try {
         evt = JSON.parse(raw.toString())
@@ -145,6 +160,10 @@ export class GptRealtimeWhisperAdapter implements SttAdapter {
       const itemId = evt.item_id ?? ''
       if (type === 'input_audio_buffer.committed') {
         cb.onCommitted(itemId)
+      } else if (type === 'session.updated') {
+        // 応答に載っている keywords の数（接続時のログの keywords= と比べる）。少なければ、サーバーが受け付けていないおそれがある
+        const keywords = evt.session?.audio?.input?.transcription?.keywords
+        console.log(`[kotodama] session updated: keywords=${Array.isArray(keywords) ? keywords.length : 0}`)
       } else if (type.endsWith('input_audio_transcription.delta')) {
         if (evt.delta) cb.onDelta(itemId, evt.delta)
       } else if (type.endsWith('input_audio_transcription.completed')) {
