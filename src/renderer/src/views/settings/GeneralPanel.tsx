@@ -1,5 +1,6 @@
 import { keySavedPlaceholder } from '../../lib/accelerator'
 import { Badge, SettingGroup, SettingRow, SwitchRow } from './controls'
+import { HistoryGroup } from './HistoryGroup'
 import type { ConfigPanelProps } from './types'
 
 interface GeneralPanelProps extends ConfigPanelProps {
@@ -33,6 +34,8 @@ export function GeneralPanel({
           />
         </SettingRow>
       </SettingGroup>
+
+      <HistoryGroup config={config} update={update} />
 
       <SettingGroup
         title="録音中のコピー（試作）"

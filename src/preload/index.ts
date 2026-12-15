@@ -5,10 +5,12 @@ import {
   KotodamaApi,
   LongRecordingAction,
   MacPermissionStatus,
+  OverlayNotice,
   RecordingStatePayload,
   SetConfigResult,
   ToggleRecordingPayload
 } from '@shared/ipc'
+import type { HistoryListPayload, RetranscribeResult } from '@shared/history'
 import type { LearningSummary } from '@shared/learning'
 import type { ProjectFolderStatus } from '@shared/project'
 
@@ -30,6 +32,9 @@ const api: KotodamaApi = {
   onTranscript: (cb) => listen<string>(IPC.transcriptText, (text) => cb(text)),
   onClips: (cb) => listen<number>(IPC.clipCount, (count) => cb(count)),
   onProject: (cb) => listen<string>(IPC.projectName, (name) => cb(name)),
+  onSegmentFailures: (cb) => listen<number>(IPC.segmentFailures, (count) => cb(count)),
+  onNotice: (cb) => listen<OverlayNotice | null>(IPC.overlayNotice, (notice) => cb(notice)),
+  onHistory: (cb) => listen<HistoryListPayload>(IPC.historyChanged, (payload) => cb(payload)),
   sendPcm: (buf) => ipcRenderer.send(IPC.audioPcm, buf),
   sendAudioEnd: () => ipcRenderer.send(IPC.audioEnd),
   reportAudioError: (message) => ipcRenderer.send(IPC.audioError, message),
@@ -55,7 +60,14 @@ const api: KotodamaApi = {
   clearLearning: () => ipcRenderer.invoke(IPC.learningClear) as Promise<LearningSummary>,
   pickProjectFolder: () => ipcRenderer.invoke(IPC.projectPickFolder) as Promise<string | null>,
   inspectProjectFolder: (folder) =>
-    ipcRenderer.invoke(IPC.projectInspect, folder) as Promise<ProjectFolderStatus>
+    ipcRenderer.invoke(IPC.projectInspect, folder) as Promise<ProjectFolderStatus>,
+  getHistory: () => ipcRenderer.invoke(IPC.historyList) as Promise<HistoryListPayload>,
+  deleteHistory: (id) => ipcRenderer.invoke(IPC.historyDelete, id) as Promise<HistoryListPayload>,
+  clearHistory: () => ipcRenderer.invoke(IPC.historyClear) as Promise<HistoryListPayload>,
+  copyHistory: (id, which) => ipcRenderer.invoke(IPC.historyCopy, id, which) as Promise<boolean>,
+  retranscribeHistory: (id) =>
+    ipcRenderer.invoke(IPC.historyRetranscribe, id) as Promise<RetranscribeResult>,
+  openHistory: () => ipcRenderer.send(IPC.historyOpen)
 }
 
 contextBridge.exposeInMainWorld('api', api)

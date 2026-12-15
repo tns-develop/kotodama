@@ -16,6 +16,8 @@ const COMMAND_TIMEOUT_MS = 1500
 export interface FrontApp {
   bundleId: string
   pid: number
+  /** 表示名（例: Code、Slack）。履歴に出す。取れなければ空 */
+  name: string
 }
 
 export type WindowTitleResult = { ok: true; title: string } | { ok: false; reason: string }
@@ -45,11 +47,12 @@ export function runCommand(file: string, args: readonly string[], timeoutMs = CO
   })
 }
 
-/** lsappinfo の出力から、バンドル ID と pid を取り出す */
+/** lsappinfo の出力から、バンドル ID と pid と表示名を取り出す */
 export function parseLsappinfo(output: string): FrontApp | null {
   const bundleId = /"CFBundleIdentifier"="([^"]*)"/.exec(output)?.[1] ?? ''
   const pid = Number(/"pid"=(\d+)/.exec(output)?.[1] ?? NaN)
-  return bundleId && Number.isInteger(pid) && pid > 0 ? { bundleId, pid } : null
+  const name = /"LSDisplayName"="([^"]*)"/.exec(output)?.[1] ?? ''
+  return bundleId && Number.isInteger(pid) && pid > 0 ? { bundleId, pid, name } : null
 }
 
 /** 前面のアプリ。取れなければ null */
@@ -57,7 +60,7 @@ export async function getFrontApp(): Promise<FrontApp | null> {
   if (process.platform !== 'darwin') return null
   const asn = (await runCommand('/usr/bin/lsappinfo', ['front']))?.trim()
   if (!asn) return null
-  const info = await runCommand('/usr/bin/lsappinfo', ['info', '-only', 'bundleid', '-only', 'pid', asn])
+  const info = await runCommand('/usr/bin/lsappinfo', ['info', '-only', 'name', '-only', 'bundleid', '-only', 'pid', asn])
   return info ? parseLsappinfo(info) : null
 }
 

@@ -6,10 +6,13 @@ import { getCACertificates, setDefaultCACertificates } from 'node:tls'
 import { app, type App, globalShortcut, session as electronSession } from 'electron'
 import { hasApiKey, loadConfig } from './store'
 import { stopDoubleCtrl } from './global-keys'
-import { createWorkerWindow, openSettingsWindow } from './windows'
-import { initTray } from './tray'
+import { IPC } from '@shared/ipc'
+import { createWorkerWindow, openHistoryWindow, openSettingsWindow, sendToHistoryViews } from './windows'
+import { initTray, refreshTray } from './tray'
 import { closeSession, getCurrentState, isRecording, toggleRecording } from './recording'
-import { applyDoubleControl, registerHotkey } from './hotkeys'
+import { applyDoubleControl, registerHotkeys } from './hotkeys'
+import { configureHistory, historyPayload, onHistoryChange } from './history'
+import { pasteHistoryEntry, retranscribeHistoryEntry } from './history-actions'
 import { registerIpcHandlers } from './ipc-handlers'
 import { runMacPermissionOnboarding, startPermissionWatcher } from './permissions'
 import { warmUpKeyboard } from './keyboard'
@@ -88,19 +91,33 @@ if (!gotTheLock) {
 
     createWorkerWindow()
 
+    const config = loadConfig()
+    // 履歴を読む（暗号化を解く）のは、トレイのメニューを作る前
+    configureHistory(config)
     initTray(
       {
         toggleRecording: () => void toggleRecording(),
         openSettings: () => openSettingsWindow(),
-        quit: () => app.quit()
+        quit: () => app.quit(),
+        openHistory: () => openHistoryWindow(),
+        recentHistory: () => {
+          const { entries, busyIds } = historyPayload()
+          return { entries, busyIds }
+        },
+        pasteHistory: (id) => void pasteHistoryEntry(id),
+        retranscribe: (id) => void retranscribeHistoryEntry(id, 'tray')
       },
       getCurrentState(),
       isRecording()
     )
+    // 履歴が変わったら、トレイの「最近の結果」と開いている画面（履歴・設定）を作り直す
+    onHistoryChange(() => {
+      refreshTray()
+      sendToHistoryViews(IPC.historyChanged, historyPayload())
+    })
 
     registerIpcHandlers()
-    const config = loadConfig()
-    registerHotkey(config.hotkey)
+    registerHotkeys(config.hotkey, config.pasteLastHotkey)
     applyDoubleControl(config.doubleControl)
     // 起動直後の処理と競合しないよう少し遅らせて、貼り付け用の nut.js を先読みする
     setTimeout(warmUpKeyboard, 2000)

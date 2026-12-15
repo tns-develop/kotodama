@@ -11,7 +11,7 @@
 import { existsSync, statSync } from 'node:fs'
 import { basename } from 'node:path'
 import { PROJECT_FILES_MAX, folderName, type ProjectFolderStatus } from '@shared/project'
-import { getFocusedWindowTitle, getFrontApp, runCommand } from './front-app'
+import { getFocusedWindowTitle, getFrontApp, runCommand, type FrontApp } from './front-app'
 
 /** VS Code 系のエディタ（VS Code・Insiders・VSCodium・Cursor・Windsurf）。ほかのアプリでは使わない */
 export const EDITOR_BUNDLE_IDS: ReadonlySet<string> = new Set([
@@ -168,10 +168,14 @@ export async function inspectProjectFolder(folder: string): Promise<ProjectFolde
 /**
  * 録音開始時に、前面のアプリとウィンドウ名から、AI 補正に渡すプロジェクトを決める。
  * 前面が VS Code 系で、ウィンドウ名に登録したフォルダの名前が出ていればそのフォルダ。
- * ウィンドウ名が読めないとき（アクセシビリティの許可がないなど）は、登録が 1 つだけならそれを使う
+ * ウィンドウ名が読めないとき（アクセシビリティの許可がないなど）は、登録が 1 つだけならそれを使う。
+ * 前面のアプリをほかの用途（履歴）でも取っているときは frontApp で渡す（2 回調べない）
  */
-export async function resolveProject(folders: readonly string[]): Promise<ProjectResolution> {
-  const app = await getFrontApp()
+export async function resolveProject(
+  folders: readonly string[],
+  frontApp: Promise<FrontApp | null> = getFrontApp()
+): Promise<ProjectResolution> {
+  const app = await frontApp
   if (!app) return { app: null, how: 'no-app', titleError: null, project: null }
   if (!EDITOR_BUNDLE_IDS.has(app.bundleId)) {
     return { app: app.bundleId, how: 'not-editor', titleError: null, project: null }

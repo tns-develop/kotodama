@@ -3,8 +3,22 @@ import { eventToAccelerator } from '../../lib/accelerator'
 import { SettingGroup, SettingRow, SwitchRow } from './controls'
 import type { ConfigPanelProps } from './types'
 
-export function HotkeyPanel({ config, update }: ConfigPanelProps) {
-  // カテゴリを切り替えるとこのパネルごと外れるので、キー録音も一緒に止まる
+/**
+ * ホットキーの入力欄と「キーを録音」。カテゴリを切り替えるとパネルごと外れるので、キー録音も一緒に止まる
+ */
+function HotkeyField({
+  label,
+  description,
+  value,
+  placeholder,
+  onChange
+}: {
+  label: string
+  description: string
+  value: string
+  placeholder: string
+  onChange: (value: string) => void
+}) {
   const [recordingKey, setRecordingKey] = useState(false)
   const [recordingHint, setRecordingHint] = useState('')
 
@@ -25,7 +39,7 @@ export function HotkeyPanel({ config, update }: ConfigPanelProps) {
       }
       const accel = eventToAccelerator(e)
       if (accel) {
-        update('hotkey', accel)
+        onChange(accel)
         setRecordingKey(false)
         return
       }
@@ -33,52 +47,76 @@ export function HotkeyPanel({ config, update }: ConfigPanelProps) {
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [recordingKey, update])
+  }, [recordingKey, onChange])
 
+  return (
+    <SettingRow as="div" label={label} description={description} stacked>
+      <input
+        type="text"
+        aria-label={label}
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value.trim())}
+      />
+      <button
+        type="button"
+        className={`btn record-key${recordingKey ? ' record-key--active' : ''}`}
+        onClick={() => setRecordingKey((v) => !v)}
+      >
+        {recordingKey ? 'キーを押す…' : 'キーを録音'}
+      </button>
+      {value && (
+        <button type="button" className="btn btn--plain" onClick={() => onChange('')}>
+          消す
+        </button>
+      )}
+      {recordingHint && (
+        <small className="recording-hint" role="status">
+          {recordingHint}
+        </small>
+      )}
+    </SettingRow>
+  )
+}
+
+export function HotkeyPanel({ config, update }: ConfigPanelProps) {
   const isWin = window.api.platform === 'win32'
 
   return (
-    <SettingGroup title="録音の開始・終了">
-      <SettingRow
-        as="div"
-        label="ホットキー"
-        description={
-          isWin
-            ? '空欄の場合は Alt+Ctrl 1回のみ。「キーを録音」は globalShortcut 用（例: Ctrl+Shift+R）'
-            : 'Electron アクセラレータ形式（例: CommandOrControl+Shift+R）。直接入力も可'
-        }
-        stacked
-      >
-        <input
-          type="text"
-          aria-label="ホットキー"
+    <>
+      <SettingGroup title="録音の開始・終了">
+        <HotkeyField
+          label="ホットキー"
+          description={
+            isWin
+              ? '空欄の場合は Alt+Ctrl 1回のみ。「キーを録音」は globalShortcut 用（例: Ctrl+Shift+R）'
+              : 'Electron アクセラレータ形式（例: CommandOrControl+Shift+R）。直接入力も可'
+          }
           value={config.hotkey}
           placeholder="例: CommandOrControl+Shift+R"
-          onChange={(e) => update('hotkey', e.target.value.trim())}
+          onChange={(v) => update('hotkey', v)}
         />
-        <button
-          type="button"
-          className={`btn record-key${recordingKey ? ' record-key--active' : ''}`}
-          onClick={() => setRecordingKey((v) => !v)}
-        >
-          {recordingKey ? 'キーを押す…' : 'キーを録音'}
-        </button>
-        {recordingHint && (
-          <small className="recording-hint" role="status">
-            {recordingHint}
-          </small>
-        )}
-      </SettingRow>
-      <SwitchRow
-        label={isWin ? 'Alt+Ctrl の同時押しで録音する' : 'Control ダブルタップで録音する'}
-        description={
-          isWin
-            ? '同時に押して離すと開始します。録音中も1回で終了します。'
-            : '録音中は Control 1 回で終了します。'
-        }
-        checked={config.doubleControl}
-        onChange={(v) => update('doubleControl', v)}
-      />
-    </SettingGroup>
+        <SwitchRow
+          label={isWin ? 'Alt+Ctrl の同時押しで録音する' : 'Control ダブルタップで録音する'}
+          description={
+            isWin
+              ? '同時に押して離すと開始します。録音中も1回で終了します。'
+              : '録音中は Control 1 回で終了します。'
+          }
+          checked={config.doubleControl}
+          onChange={(v) => update('doubleControl', v)}
+        />
+      </SettingGroup>
+
+      <SettingGroup title="最後の結果をもう一度貼る">
+        <HotkeyField
+          label="ホットキー（任意）"
+          description="押すと、履歴の最新の結果を前面のアプリに貼ります。空欄なら使いません。押したキーを離すのを少し待ってから貼ります。"
+          value={config.pasteLastHotkey}
+          placeholder={isWin ? '例: Ctrl+Alt+V' : '例: CommandOrControl+Alt+V'}
+          onChange={(v) => update('pasteLastHotkey', v)}
+        />
+      </SettingGroup>
+    </>
   )
 }

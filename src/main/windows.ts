@@ -1,16 +1,20 @@
 /**
- * ウィンドウ管理モジュール。worker / settings / overlay の生成・表示・IPC送信を担う。
+ * ウィンドウ管理モジュール。worker / settings / history / overlay の生成・表示・IPC送信を担う。
  */
 import { join } from 'node:path'
 import { BrowserWindow, screen } from 'electron'
-import { IPC, ToggleRecordingPayload } from '@shared/ipc'
+import { IPC, OverlayNotice, ToggleRecordingPayload } from '@shared/ipc'
 
 const RENDERER_DEV_URL = process.env['ELECTRON_RENDERER_URL']
 
 let workerWindow: BrowserWindow | null = null
 let settingsWindow: BrowserWindow | null = null
 let overlayWindow: BrowserWindow | null = null
+let historyWindow: BrowserWindow | null = null
 let longRecordingDialogWindow: BrowserWindow | null = null
+/** 録音の外でピルに出している知らせ。ピルの画面を作り直したら送り直す */
+let currentNotice: OverlayNotice | null = null
+let noticeTimer: ReturnType<typeof setTimeout> | null = null
 
 function loadRenderer(win: BrowserWindow, hash = ''): void {
   if (RENDERER_DEV_URL) {
@@ -70,6 +74,38 @@ export function closeSettingsWindow(): void {
   settingsWindow?.close()
 }
 
+/** 結果の履歴の画面（補強 4） */
+export function openHistoryWindow(): void {
+  if (historyWindow && !historyWindow.isDestroyed()) {
+    if (historyWindow.isMinimized()) historyWindow.restore()
+    historyWindow.show()
+    historyWindow.focus()
+    return
+  }
+  historyWindow = new BrowserWindow({
+    width: 680,
+    height: 620,
+    resizable: true,
+    minWidth: 480,
+    minHeight: 360,
+    title: 'Kotodama 履歴',
+    webPreferences: {
+      preload: preloadPath(),
+      sandbox: false,
+      contextIsolation: true
+    }
+  })
+  historyWindow.on('closed', () => {
+    historyWindow = null
+  })
+  historyWindow.setMenu(null)
+  loadRenderer(historyWindow, 'history')
+}
+
+export function closeHistoryWindow(): void {
+  historyWindow?.close()
+}
+
 function ensureOverlayWindow(): BrowserWindow {
   if (overlayWindow && !overlayWindow.isDestroyed()) return overlayWindow
   overlayWindow = new BrowserWindow({
@@ -101,6 +137,12 @@ function ensureOverlayWindow(): BrowserWindow {
 
 export function showOverlay(): void {
   const win = ensureOverlayWindow()
+  placeNearCursor(win)
+  win.showInactive()
+}
+
+/** カーソル近傍に配置（カーソルを隠さないようオフセット）。表示を始めるときだけ配置する */
+function placeNearCursor(win: BrowserWindow): void {
   const cursor = screen.getCursorScreenPoint()
   const { workArea } = screen.getDisplayNearestPoint(cursor)
   const [w, h] = win.getSize()
@@ -110,7 +152,50 @@ export function showOverlay(): void {
   const x = clamp(cursor.x + 16, workArea.x, workArea.x + workArea.width - w)
   const y = clamp(cursor.y + 20, workArea.y, workArea.y + workArea.height - h)
   win.setPosition(Math.round(x), Math.round(y))
+}
+
+/**
+ * 録音の外でピルに知らせを出す（文字起こしし直した結果など）。durationMs 後に消してピルを隠す（0 なら消さない）。
+ * 録音中は呼ばない（呼ぶ側が確かめる）
+ */
+export function showOverlayNotice(notice: OverlayNotice, durationMs: number): void {
+  const win = ensureOverlayWindow()
+  if (noticeTimer) clearTimeout(noticeTimer)
+  noticeTimer = null
+  const wasShowing = currentNotice !== null && win.isVisible()
+  currentNotice = notice
+  if (!wasShowing) placeNearCursor(win)
   win.showInactive()
+  win.webContents.send(IPC.overlayNotice, notice)
+  if (durationMs > 0) {
+    noticeTimer = setTimeout(() => {
+      noticeTimer = null
+      clearOverlayNotice(true)
+    }, durationMs)
+  }
+}
+
+/** 知らせを消す。hide なら隠す（録音を始めるときは隠さない。すぐ録音の表示に変わる） */
+export function clearOverlayNotice(hide: boolean): void {
+  if (noticeTimer) clearTimeout(noticeTimer)
+  noticeTimer = null
+  if (!currentNotice) return
+  currentNotice = null
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    overlayWindow.webContents.send(IPC.overlayNotice, null)
+    if (hide) overlayWindow.hide()
+  }
+}
+
+export function isOverlayNoticeShowing(): boolean {
+  return currentNotice !== null
+}
+
+/** ピルの画面が読み込み直されたとき（rendererReady）に、出している知らせを送り直す */
+export function resendOverlayNotice(): void {
+  if (currentNotice && overlayWindow && !overlayWindow.isDestroyed()) {
+    overlayWindow.webContents.send(IPC.overlayNotice, currentNotice)
+  }
 }
 
 export function hideOverlay(): void {
@@ -150,7 +235,14 @@ export function closeLongRecordingDialog(): void {
 
 /** 全ウィンドウへ同一チャンネルで送信する。 */
 export function broadcast(channel: string, payload?: unknown): void {
-  for (const win of [workerWindow, overlayWindow, settingsWindow]) {
+  for (const win of [workerWindow, overlayWindow, settingsWindow, historyWindow]) {
+    if (win && !win.isDestroyed()) win.webContents.send(channel, payload)
+  }
+}
+
+/** 設定と履歴の画面にだけ送る（履歴の文を、ピルや録音用の見えないウィンドウには渡さない） */
+export function sendToHistoryViews(channel: string, payload?: unknown): void {
+  for (const win of [settingsWindow, historyWindow]) {
     if (win && !win.isDestroyed()) win.webContents.send(channel, payload)
   }
 }

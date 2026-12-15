@@ -11,6 +11,12 @@ export const STT_MODELS = [
 export const DEFAULT_STT_MODEL = STT_MODELS[0].id
 
 /**
+ * 残した音声を文字起こしし直すモデル（補強 1。POST /v1/audio/transcriptions に音声ファイルを送る）。
+ * 公式が録音の文字起こしに勧めているモデル。$0.0045/分、ファイルは 25MB まで（2026-12-15 に公式ドキュメントで確認）
+ */
+export const FILE_TRANSCRIBE_MODEL = 'gpt-transcribe'
+
+/**
  * 表記補正・音声編集のモデルの選択肢。設定には id を保存し、API には apiModel を送る
  * （同じモデルを推論の強さ違いで並べるため、id とモデル名を分けている）。
  * gpt-6-luna の reasoning_effort は none / low / medium（既定）/ high / xhigh / max。minimal は 400 になる
@@ -49,10 +55,10 @@ export function sttLanguageFields(
 
 /**
  * 文字起こしのヒント（keywords）を受け付けると公式に書かれているモデル（gpt-transcribe と gpt-live-transcribe。
- * gpt-transcribe は選択肢にない）。gpt-realtime-whisper は対応が書かれていない。
+ * gpt-transcribe は録音の選択肢になく、文字起こしし直すときだけ使う）。gpt-realtime-whisper は対応が書かれていない。
  * 受け付けないモデルに送るとセッションの設定ごと拒否されるおそれがあるので、許可リストで持つ
  */
-const STT_KEYWORD_MODELS: ReadonlySet<string> = new Set(['gpt-live-transcribe'])
+const STT_KEYWORD_MODELS: ReadonlySet<string> = new Set(['gpt-live-transcribe', FILE_TRANSCRIBE_MODEL])
 
 /** keywords の語数の上限。公式に記載がないので、辞書の上限と同じにしている（要計測） */
 export const STT_KEYWORDS_MAX = DICTIONARY_MAX_ENTRIES

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { type RecordingMode, type RecordingState } from '@shared/ipc'
+import { type OverlayNotice, type RecordingMode, type RecordingState } from '@shared/ipc'
 
 const STATE_LABELS: Record<RecordingState, string> = {
   idle: '',
@@ -26,6 +26,10 @@ export function OverlayView() {
   const [clipCount, setClipCount] = useState(0)
   /** AI 補正にファイル名を渡しているプロジェクト（感動 D） */
   const [projectName, setProjectName] = useState('')
+  /** このセッションで聞き取れなかった区切りの数（補強 1） */
+  const [failures, setFailures] = useState(0)
+  /** 録音の外で出す知らせ（文字起こしし直しの結果など） */
+  const [notice, setNotice] = useState<OverlayNotice | null>(null)
 
   useEffect(() => {
     const offState = window.api.onState((p) => {
@@ -38,9 +42,14 @@ export function OverlayView() {
       if (p.state === 'connecting' || p.state === 'idle') {
         setClipCount(0)
         setProjectName('')
+        setFailures(0)
       }
+      // 録音を始めたら、前に出していた知らせは消す
+      if (p.state === 'connecting' || p.state === 'recording') setNotice(null)
     })
     const offClips = window.api.onClips((count) => setClipCount(count))
+    const offFailures = window.api.onSegmentFailures((count) => setFailures(count))
+    const offNotice = window.api.onNotice((next) => setNotice(next))
     const offProject = window.api.onProject((name) => setProjectName(name))
     // main が区間をつないだ全文を送ってくるので、受け取るたびに置き換える
     const offTranscript = window.api.onTranscript((text) => setPartial(text))
@@ -50,6 +59,8 @@ export function OverlayView() {
       offTranscript()
       offClips()
       offProject()
+      offFailures()
+      offNotice()
     }
   }, [])
 
@@ -58,12 +69,28 @@ export function OverlayView() {
     mode === 'edit' && selectionPreview && state !== 'idle' && state !== 'error'
   const showClips = clipCount > 0 && (state === 'recording' || state === 'finalizing')
   const showProject = projectName && (state === 'recording' || state === 'finalizing')
+  const showFailures = failures > 0 && (state === 'recording' || state === 'finalizing')
+
+  // 録音していないときの知らせ。録音の表示より後に来たものだけ出す（録音を始めたら消える）
+  if (notice && (state === 'idle' || state === 'error')) {
+    return (
+      <div className="overlay">
+        <div className={`pill pill--notice pill--notice-${notice.tone}`}>
+          <span className="dot" />
+          <span className="partial notice">{notice.text}</span>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="overlay">
       {showSelection && <div className="edit-chip">選択中: {selectionPreview}</div>}
       {showClips && <div className="edit-chip">コピー {clipCount} 件を文に添えます</div>}
       {showProject && <div className="edit-chip">{projectName} のファイル名で書きます</div>}
+      {showFailures && (
+        <div className="edit-chip edit-chip--warn">一部を聞き取れませんでした（音声は履歴に残します）</div>
+      )}
       <div className={`pill pill--${state}`}>
         <span className="dot" />
         <span className="label">{label}</span>

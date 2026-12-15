@@ -1,6 +1,8 @@
 import type { DictionaryEntry } from './dictionary'
+import type { HistoryListPayload, RetranscribeResult } from './history'
 import type { LearningSummary } from './learning'
 import type { ProjectFolderStatus } from './project'
+import { DEFAULT_HISTORY_MAX } from './history'
 import { DEFAULT_CORRECTION_MODEL, DEFAULT_STT_MODEL, MODEL_CATALOG_REV } from './models'
 
 export const IPC = {
@@ -32,6 +34,16 @@ export const IPC = {
   projectPickFolder: 'project:pickFolder',
   /** プロジェクトのフォルダの状態（ファイルの数か、使えない理由） */
   projectInspect: 'project:inspect',
+  /** 結果の履歴（補強 4）。一覧を取る */
+  historyList: 'history:list',
+  historyDelete: 'history:delete',
+  historyClear: 'history:clear',
+  /** 履歴の文をクリップボードに入れる */
+  historyCopy: 'history:copy',
+  /** 残した音声を文字起こしし直す（補強 1） */
+  historyRetranscribe: 'history:retranscribe',
+  /** 履歴の画面を開く */
+  historyOpen: 'history:open',
   // main -> renderer
   recordingToggle: 'recording:toggle',
   recordingState: 'recording:state',
@@ -40,7 +52,13 @@ export const IPC = {
   /** 録音中にコピーして、文に添えるテキストの数（感動 A の試作） */
   clipCount: 'recording:clips',
   /** AI 補正にファイル名を渡すプロジェクトの名前（感動 D） */
-  projectName: 'recording:project'
+  projectName: 'recording:project',
+  /** このセッションで聞き取れなかった区切りの数（補強 1） */
+  segmentFailures: 'recording:failures',
+  /** 履歴が変わった（一覧を送る） */
+  historyChanged: 'history:changed',
+  /** 録音の外でピルに出す知らせ（文字起こしし直した結果など）。null で消す */
+  overlayNotice: 'overlay:notice'
 } as const
 
 export type TranscriptionDelay = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
@@ -125,6 +143,15 @@ export interface AppConfig {
    * 音声編集モードでは働かない
    */
   clipboardRefs: boolean
+  /**
+   * 結果の履歴と、失敗した録音の音声を、暗号化してディスクに残すか（補強 1・4）。既定 true。
+   * false でも kotodama を終了するまではメモリに持ち、トレイの「最近の結果」から貼れる
+   */
+  historyEnabled: boolean
+  /** 履歴に残す件数。HISTORY_MAX_OPTIONS のどれか。既定 50 */
+  historyMax: number
+  /** 最後の結果をもう一度貼るホットキー（Electron accelerator）。空文字なら未登録（既定） */
+  pasteLastHotkey: string
 }
 
 export function getDefaultConfig(platform: KotodamaPlatform): AppConfig {
@@ -148,7 +175,10 @@ export function getDefaultConfig(platform: KotodamaPlatform): AppConfig {
     soundEnabled: true,
     microphoneDeviceId: '',
     voiceEditEnabled: true,
-    clipboardRefs: false
+    clipboardRefs: false,
+    historyEnabled: true,
+    historyMax: DEFAULT_HISTORY_MAX,
+    pasteLastHotkey: ''
   }
 }
 
@@ -159,6 +189,8 @@ export interface SetConfigResult {
   config: AppConfig
   /** 指定ホットキーの登録に成功したか（失敗時は config.hotkey は直前の有効値に戻る） */
   hotkeyOk: boolean
+  /** 「最後の結果をもう一度貼る」の登録に成功したか（失敗時は config.pasteLastHotkey は直前の有効値に戻る） */
+  pasteLastHotkeyOk: boolean
 }
 
 export type RecordingState = 'idle' | 'connecting' | 'recording' | 'finalizing' | 'error'
@@ -172,6 +204,12 @@ export interface RecordingStatePayload {
   mode?: RecordingMode
   /** 編集モード時、書き換え対象の選択テキスト先頭（オーバーレイ表示用） */
   selectionPreview?: string
+}
+
+/** 録音の外でピルに出す知らせ */
+export interface OverlayNotice {
+  text: string
+  tone: 'info' | 'ok' | 'error'
 }
 
 export interface ToggleRecordingPayload {
@@ -206,6 +244,12 @@ export interface KotodamaApi {
   onClips(cb: (count: number) => void): Unsubscribe
   /** AI 補正にファイル名を渡すプロジェクトの名前 */
   onProject(cb: (name: string) => void): Unsubscribe
+  /** このセッションで聞き取れなかった区切りの数 */
+  onSegmentFailures(cb: (count: number) => void): Unsubscribe
+  /** 録音の外でピルに出す知らせ。null で消す */
+  onNotice(cb: (notice: OverlayNotice | null) => void): Unsubscribe
+  /** 履歴が変わった */
+  onHistory(cb: (payload: HistoryListPayload) => void): Unsubscribe
   sendPcm(buf: ArrayBuffer): void
   sendAudioEnd(): void
   reportAudioError(message: string): void
@@ -230,4 +274,11 @@ export interface KotodamaApi {
   /** プロジェクトのフォルダを選ぶ。やめたら null */
   pickProjectFolder(): Promise<string | null>
   inspectProjectFolder(folder: string): Promise<ProjectFolderStatus>
+  getHistory(): Promise<HistoryListPayload>
+  deleteHistory(id: string): Promise<HistoryListPayload>
+  clearHistory(): Promise<HistoryListPayload>
+  /** 履歴の文（which=text は貼った文、raw は文字起こしの生の文）をクリップボードに入れる。入れたら true */
+  copyHistory(id: string, which: 'text' | 'raw'): Promise<boolean>
+  retranscribeHistory(id: string): Promise<RetranscribeResult>
+  openHistory(): void
 }

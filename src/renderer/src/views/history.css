@@ -1,0 +1,136 @@
+/* 履歴の画面: 上に見出しと切り替え、真ん中に一覧（ここだけスクロール）、下に操作の結果 */
+.history-view {
+  height: 100vh;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  background: var(--window);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.history-view--loading {
+  display: block;
+  padding: 24px;
+}
+
+.history-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 20px 4px;
+}
+
+.history-header h1 {
+  margin: 0 auto 0 0;
+  font-size: 17px;
+  line-height: 1.4;
+}
+
+.history-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.history-lead {
+  margin: 0;
+  padding: 0 20px 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.history-list {
+  overflow-y: auto;
+  padding: 4px 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.history-empty {
+  margin: 24px 0;
+  color: var(--muted);
+  text-align: center;
+}
+
+.history-item {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+  padding: 10px 14px;
+}
+
+.history-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.history-meta time {
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.history-mode {
+  padding: 0 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+}
+
+.history-note {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  color: var(--warn);
+}
+
+.history-text {
+  margin: 6px 0 0;
+  max-height: 9em;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.history-text--empty {
+  color: var(--muted);
+}
+
+.history-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.history-actions .form-error {
+  flex: 1 1 100%;
+  text-align: right;
+}
+
+.history-view .btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.history-footer {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 6px 20px;
+  border-top: 1px solid var(--line);
+}
+
+.history-footer .message {
+  text-align: left;
+}

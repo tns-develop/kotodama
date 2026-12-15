@@ -201,6 +201,15 @@ export function SettingsView() {
       showHotkeyError('ホットキーが無効です（修飾キー＋通常キーの組み合わせが必要）')
       return
     }
+    const pasteLast = config.pasteLastHotkey.trim()
+    if (pasteLast && !isValidAccelerator(pasteLast)) {
+      showHotkeyError('「最後の結果をもう一度貼る」のホットキーが無効です（修飾キー＋通常キーの組み合わせが必要）')
+      return
+    }
+    if (pasteLast && pasteLast === config.hotkey.trim()) {
+      showHotkeyError('「最後の結果をもう一度貼る」に、録音のホットキーと同じキーは使えません')
+      return
+    }
     try {
       if (apiKeyInput.trim()) {
         await window.api.saveApiKey(apiKeyInput.trim())
@@ -226,7 +235,10 @@ export function SettingsView() {
         soundEnabled: config.soundEnabled,
         microphoneDeviceId: config.microphoneDeviceId,
         voiceEditEnabled: config.voiceEditEnabled,
-        clipboardRefs: config.clipboardRefs
+        clipboardRefs: config.clipboardRefs,
+        historyEnabled: config.historyEnabled,
+        historyMax: config.historyMax,
+        pasteLastHotkey: pasteLast
       })
       setConfig(result.config)
       setSavedConfig(result.config)
@@ -236,6 +248,12 @@ export function SettingsView() {
       if (!result.hotkeyOk) {
         showHotkeyError(
           'ホットキーを登録できませんでした（他アプリと競合の可能性）。前の設定に戻しました'
+        )
+        return
+      }
+      if (!result.pasteLastHotkeyOk) {
+        showHotkeyError(
+          '「最後の結果をもう一度貼る」のホットキーを登録できませんでした（他アプリと競合の可能性）。前の設定に戻しました'
         )
         return
       }

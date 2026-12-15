@@ -8,10 +8,12 @@ import {
   failSessionWithAudioError,
   handleLongRecordingResponse
 } from './recording'
-import { applyDoubleControl, getActiveHotkey, registerHotkey } from './hotkeys'
+import { applyDoubleControl, getActiveHotkey, getActivePasteLastHotkey, registerHotkeys } from './hotkeys'
 import { clearLearning, dismissLearned, forgetLearnedCovered, learningSummary } from './term-learning'
 import { inspectProjectFolder } from './project-terms'
-import { closeSettingsWindow, openSettingsWindow } from './windows'
+import { clearHistory, configureHistory, deleteHistory, historyPayload } from './history'
+import { copyHistoryEntry, retranscribeHistoryEntry } from './history-actions'
+import { closeSettingsWindow, openHistoryWindow, openSettingsWindow, resendOverlayNotice } from './windows'
 import {
   ensureMicrophoneAccess,
   getMacPermissionStatus,
@@ -35,8 +37,11 @@ export function registerIpcHandlers(): void {
   ipcMain.on(IPC.audioEnd, () => onAudioEnd())
   /** getUserMedia 失敗など、renderer 側の音声取得エラーをセッション失敗として扱う */
   ipcMain.on(IPC.audioError, (_e, message: string) => failSessionWithAudioError(message))
-  /** オーバーレイ等の renderer 起動完了。現在の録音状態を即座に同期する */
-  ipcMain.on(IPC.rendererReady, () => broadcastCurrentState())
+  /** オーバーレイ等の renderer 起動完了。現在の録音状態と、出している知らせを即座に同期する */
+  ipcMain.on(IPC.rendererReady, () => {
+    broadcastCurrentState()
+    resendOverlayNotice()
+  })
   /** 長時間録音の確認ダイアログでユーザーが「続ける / 停止」を選んだ結果 */
   ipcMain.on(IPC.longRecordingResponse, (_e, action: LongRecordingAction) => {
     handleLongRecordingResponse(action)
@@ -55,12 +60,18 @@ export function registerIpcHandlers(): void {
     let merged = saveConfig(partial)
 
     // ホットキー文字列を OS グローバルショートカットとして再登録
-    const hotkeyOk = registerHotkey(merged.hotkey)
+    const { hotkeyOk, pasteLastOk } = registerHotkeys(merged.hotkey, merged.pasteLastHotkey)
     const activeHotkey = getActiveHotkey()
     // 登録失敗時は直前の有効キーへロールバック（activeHotkey が空文字でも有効＝Windows デフォルト）
     if (!hotkeyOk && merged.hotkey.trim() !== activeHotkey) {
       merged = saveConfig({ hotkey: activeHotkey })
     }
+    const activePasteLast = getActivePasteLastHotkey()
+    if (!pasteLastOk && merged.pasteLastHotkey.trim() !== activePasteLast) {
+      merged = saveConfig({ pasteLastHotkey: activePasteLast })
+    }
+    // 「履歴を残す」を OFF にしたら、保存済みの履歴と音声をディスクから消す（メモリには残す）
+    configureHistory(merged)
 
     applyDoubleControl(merged.doubleControl)
     reportHookState()
@@ -70,8 +81,29 @@ export function registerIpcHandlers(): void {
       void runMacPermissionOnboarding()
     }
 
-    return { config: merged, hotkeyOk }
+    return { config: merged, hotkeyOk, pasteLastHotkeyOk: pasteLastOk }
   })
+
+  // --- 結果の履歴（補強 4）と、残した音声の文字起こしし直し（補強 1） ---
+
+  ipcMain.on(IPC.historyOpen, () => openHistoryWindow())
+  ipcMain.handle(IPC.historyList, () => historyPayload())
+  ipcMain.handle(IPC.historyDelete, (_e, id: unknown) => {
+    if (typeof id === 'string') deleteHistory(id)
+    return historyPayload()
+  })
+  ipcMain.handle(IPC.historyClear, () => {
+    clearHistory()
+    return historyPayload()
+  })
+  ipcMain.handle(IPC.historyCopy, (_e, id: unknown, which: unknown) =>
+    typeof id === 'string' && (which === 'text' || which === 'raw') ? copyHistoryEntry(id, which) : false
+  )
+  ipcMain.handle(IPC.historyRetranscribe, (_e, id: unknown) =>
+    typeof id === 'string'
+      ? retranscribeHistoryEntry(id, 'window')
+      : { ok: false, error: '履歴の指定が正しくありません' }
+  )
 
   // --- 使うほど言葉を覚える（感動 E）。候補は保存済みの辞書で絞る（画面の書きかけの辞書では、画面側でもう一度絞る） ---
 

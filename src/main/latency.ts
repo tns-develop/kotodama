@@ -1,6 +1,8 @@
 /**
  * 停止→貼り付けのレイテンシ計測。セッションごとに 1 行ログと JSONL 1 行を出す。
  * 時刻はすべて録音停止（T0）からの相対 ms。補正は録音中に始まるため負の値もありうる。
+ * 貼れなかったセッション（中断・エラー・時間切れ・何も話さなかった）も outcome を付けて残す（補強 1）。
+ * outcome のない古い行は ok
  */
 import { app } from 'electron'
 import { appendFile } from 'node:fs'
@@ -8,6 +10,16 @@ import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 
 export type LatencyMark = 'audioEnd' | 'commit' | 'commitSkipped' | 'sttDone' | 'llmDone' | 'paste'
+
+/**
+ * セッションの結果。ok = 貼った / partial = 一部の区切りを聞き取れないまま貼った /
+ * copied = 貼れないのでクリップボードに入れた / empty = 文がなかった / cancel = 中断 /
+ * error = エラー / timeout = 停止後に文字起こしが返らなかった
+ */
+export type SessionOutcome = 'ok' | 'partial' | 'copied' | 'empty' | 'cancel' | 'error' | 'timeout'
+
+/** 計測ログに残すエラー文の長さの上限 */
+const ERROR_MAX_CHARS = 200
 
 type CorrectionOutcome = 'ok' | 'cut' | 'failed'
 
@@ -70,9 +82,12 @@ export class LatencyTrace {
     return Math.round(at - this.stopAt)
   }
 
-  /** 1 行ログを出し、JSONL へ追記する。停止前（キャンセル等）や二重呼び出しでは何もしない */
-  report(): void {
-    if (this.reported || this.stopAt === null) return
+  /**
+   * 1 行ログを出し、JSONL へ追記する。二重呼び出しでは何もしない。
+   * 停止前に終わったセッション（中断・録音中のエラー）は、停止からの時刻が空になる
+   */
+  report(outcome: SessionOutcome = 'ok', error?: string): void {
+    if (this.reported) return
     this.reported = true
 
     const marks: Partial<Record<LatencyMark, number>> = {}
@@ -88,8 +103,12 @@ export class LatencyTrace {
     // 補正ごとの「開始..終了 結果」（停止からの相対 ms）。どの区間がどれだけかかり、どこで打ち切られたかを見る
     const spans = done.map((c) => `${this.rel(c.startAt)}..${this.rel(c.endAt)} ${c.outcome}`)
 
+    // API キーらしい文字列は伏せる（「Incorrect API key provided: sk-...」が入ることがある）
+    const errorText = error ? error.replace(/sk-[\w*-]+/g, 'sk-…').slice(0, ERROR_MAX_CHARS) : undefined
     const entry = {
       at: new Date().toISOString(),
+      outcome,
+      error: errorText,
       total: marks.paste,
       ...marks,
       corrections: done.length,
@@ -110,7 +129,7 @@ export class LatencyTrace {
       .map(([k, v]) => `${k}=${v}`)
       .join(' ')
     console.log(
-      `[kotodama] latency total=${marks.paste ?? '-'}ms audioEnd=${fmt(marks.audioEnd)} commit=${commit} stt=${fmt(marks.sttDone)} llm=${llm} paste=${fmt(marks.paste)} tier=${entry.appliedTier ?? '-'} ${metaText}`
+      `[kotodama] latency outcome=${outcome} total=${marks.paste ?? '-'}ms audioEnd=${fmt(marks.audioEnd)} commit=${commit} stt=${fmt(marks.sttDone)} llm=${llm} paste=${fmt(marks.paste)} tier=${entry.appliedTier ?? '-'} ${metaText}`
     )
 
     appendFile(latencyLogPath(), `${JSON.stringify(entry)}\n`, 'utf-8', (err) => {

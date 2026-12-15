@@ -54,8 +54,9 @@ globalShortcut (main)
 | ウィンドウ | 役割 | hash |
 | --- | --- | --- |
 | worker | 非表示。マイク取得・PCM 送信 | （なし） |
-| overlay | 録音中の浮遊ピル（delta プレビュー） | `#overlay` |
+| overlay | 録音中の浮遊ピル（delta プレビュー）。録音の外では知らせ（文字起こしし直しの結果など）も出す | `#overlay` |
 | settings | 設定（左サイドバーでカテゴリを切り替え） | `#settings` |
+| history | 結果の履歴（トレイの「最近の結果」→「履歴を開く…」、設定の「一般」→「履歴を開く…」） | `#history` |
 
 ### 主要ファイル
 
@@ -74,6 +75,9 @@ src/
 │   ├── front-app.ts      # 前面のアプリ（lsappinfo）とウィンドウ名（AX を JXA から）。macOS だけ
 │   ├── project-terms.ts  # 前面のエディタで開いているプロジェクトのファイル名を集め、AI 補正に渡す
 │   ├── clipboard-watch.ts / clip-refs.ts  # 録音中のコピーを文に添える（感動 A の試作）
+│   ├── history.ts        # 結果の履歴と失敗した録音の音声（safeStorage で暗号化して userData に残す）
+│   ├── history-actions.ts  # 履歴から貼る・コピー・文字起こしし直す（トレイ・ホットキー・履歴の画面から）
+│   ├── recovery.ts       # 録音中の音声を持つ、WAV にして gpt-transcribe で文字起こしし直す
 │   ├── store.ts          # safeStorage (APIキー), config.json
 │   └── permissions.ts    # マイク / アクセシビリティ案内
 ├── preload/index.ts      # contextBridge → window.api
@@ -82,6 +86,7 @@ src/
 │   └── src/
 │       ├── App.tsx       # worker / settings / overlay ビュー
 │       ├── views/SettingsView.tsx  # 設定画面の枠（読み込み・保存・サイドバー・フッター）
+│       ├── views/HistoryView.tsx   # 結果の履歴の画面
 │       ├── views/settings/         # 設定画面のカテゴリ別パネル、共通部品、CSS
 │       ├── audio.ts      # getUserMedia, AudioContext.resume()
 │       └── pcm-worklet.js
@@ -90,7 +95,8 @@ src/
     ├── models.ts         # STT・補正モデルの一覧、モデルごとの項目の違い（language / keywords）
     ├── dictionary.ts     # 用語辞書の型・上限・検査
     ├── learning.ts       # 覚えた言葉の候補の型と、候補を辞書に入れる処理
-    └── project.ts        # プロジェクトのフォルダの検査・上限
+    ├── project.ts        # プロジェクトのフォルダの検査・上限
+    └── history.ts        # 履歴の型・件数の選択肢
 ```
 
 ---
@@ -171,9 +177,15 @@ npm run dev
 [kotodama] ready: ... apiKey=set|unset
 [kotodama] connecting: model=..., lang=..., delay=...
 [kotodama] committing: sent N bytes (~Xms of audio)   # 停止時に commit したとき。48000 byte/sec 目安
-[kotodama] latency total=742ms audioEnd=+3 commit=+3 stt=+520 llm=+735 (1/3 cut) paste=+742 tier=priority ...
+[kotodama] latency outcome=ok total=742ms audioEnd=+3 commit=+3 stt=+520 llm=+735 (1/3 cut) paste=+742 tier=priority ...
                                                       # 停止→貼り付けの内訳（T0 からの ms）。commit=skip は区切りの無音中に停止
+                                                      # outcome は ok / partial / copied / empty / cancel / error / timeout（貼れなかったセッションも出る）
 [kotodama] session error: ...                         # 失敗時の詳細
+[kotodama] transcription did not complete in 8000ms after stop, finishing with completed segments
+                                                      # 停止後に文字起こしが返らない。確定した区間だけ貼る
+[kotodama] rescued to history: 18 chars, audio 4.2s   # 録音中に切れた。途中までの文と音声を履歴に残した
+[kotodama] paste skipped: accessibility is not granted, the text is on the clipboard
+[kotodama] retranscribed: 4.2s of audio, 31 chars in 2140ms  # 残した音声を文字起こしし直した
 ```
 
 - **committing が出ない** → main が古い / 停止前に API 側エラーで切断
@@ -255,7 +267,7 @@ npm run dev
 | 項目 | 実装内容 |
 | --- | --- |
 | **計測** | 新規 [`latency.ts`](../src/main/latency.ts)。停止時刻 T0 からの相対 ms で `audioEnd / commit / sttDone / llmDone / paste` と区間ごとの補正（ok / cut / failed、適用された service_tier）を記録し、`[kotodama] latency total=...` を 1 行出す。同じ内容を `userData/latency.jsonl` に追記する（配布ビルドでも集計できる） |
-| **区間分割** | 新規 [`vad.ts`](../src/main/vad.ts) `SilenceSegmenter`。main に届く PCM の RMS（約 -40 dBFS 以上を発話）を見て、発話 300ms 以上のあとに無音が 600ms 続いたら [`realtime.ts`](../src/main/realtime.ts) が commit する。区間ごとに `completed` が届く。当初は `server_vad` にしたが gpt-live-transcribe が非対応だったため、`turn_detection: null` のままアプリ側で区切る方式にした。コールバックは `item_id` 付き（`onCommitSent / onCommitted / onDelta / onCompleted / onCommitEmpty`）。`...transcription.failed` は空文字で確定扱い |
+| **区間分割** | 新規 [`vad.ts`](../src/main/vad.ts) `SilenceSegmenter`。main に届く PCM の RMS（約 -40 dBFS 以上を発話）を見て、発話 300ms 以上のあとに無音が 600ms 続いたら [`realtime.ts`](../src/main/realtime.ts) が commit する。区間ごとに `completed` が届く。当初は `server_vad` にしたが gpt-live-transcribe が非対応だったため、`turn_detection: null` のままアプリ側で区切る方式にした。コールバックは `item_id` 付き（`onCommitSent / onCommitted / onDelta / onCompleted / onCommitEmpty`）。`...transcription.failed` は空文字で確定扱い（2026-12-15 から、失敗した区間として数え、ピルに出して音声を残す。§8「話した内容を失わない・履歴と再貼り付け」） |
 | **区間ごとの補正** | 新規 [`transcript-pipeline.ts`](../src/main/transcript-pipeline.ts)。区間が確定したらすぐ `correctSegment()`（[`post-process.ts`](../src/main/post-process.ts)）を開始する。直前の区間を参考文脈として最大 100 文字渡す。区間は CJK 境界なら空文字、それ以外は半角スペースでつなぐ |
 | **補正の締切** | `CORRECTION_DEADLINE_MS = 800`（T0 から）。締切までに返らない補正は中断し、その区間はルール辞書補正の結果を貼る。音声編集モードは LLM の結果がないと貼れないので締切なし（8s）。**2026-12-14 に設定化**（下の「LLM 補正の待ち方の設定」。既定は品質優先。停止から 0.8 秒での打ち切りは廃止し、補正ごとに待つ上限を設けた） |
 | **commit の判断** | 250ms 固定待ちを廃止。worker がマイク停止後に `audio:end` を送り、main はそれを受けてすぐ判断する（保険 150ms）。最後の区切り以降に発話（100ms 以上）があるときだけ commit する。区間がまだ無ければ従来どおり全体を commit する。区切りの無音中に停止した場合は commit せず、STT 待ちがほぼゼロになる。音声 100ms 未満で区間もなければ何もせず終了 |
@@ -465,6 +477,46 @@ npm run dev
 - Claude Code（VS Code 拡張・端末版）が、貼った `@src/main/recording.ts` をファイル参照として扱うか
 - ファイル名の一覧で prompt が長くなった分（見込みで 81 件なら約 1,000 トークン、300 件なら数千トークン）、補正がどれだけ遅くなるか。`latency.jsonl` の `projectFiles` で分けて比べる
 
+### 話した内容を失わない・履歴と再貼り付け（補強 1・4。2026-12-15 実装済み・実機確認待ち）
+
+[usability-roadmap](./usability-roadmap/README.md) の補強 1 と 4（[03-proposals.md](./usability-roadmap/03-proposals.md)）。失敗したときに、確定した文と音声を捨てずに残し、知らせる。結果は履歴に残し、トレイから貼り直せる。03 の変更内容は 1・4 とも全部入れた（4 の「任意のホットキー」も入れた）。
+
+| 項目 | 実装内容 |
+| --- | --- |
+| **失敗も記録する** | [`latency.ts`](../src/main/latency.ts) の `report(outcome, error)`。`latency.jsonl` に `outcome`（`ok` / `partial` = 一部の区切りを聞き取れないまま貼った / `copied` = 貼れずクリップボードへ / `empty` = 文がなかった / `cancel` / `error` / `timeout`）と `error`（200 文字まで。`sk-...` は伏せる）を残す。停止前に終わったセッション（中断・録音中のエラー）も書き、停止からの時刻は空になる。ほかに `stage`（終わった段階: `connecting` / `recording` / `finalizing`）、`rescued`（`pasted` = 確定した分を貼った / `history` = 履歴に残した）、`failedSegments`。`outcome` のない古い行は `ok`。待ち時間を集計するときは `outcome` が `ok` の行に絞る |
+| **停止後の 8 秒の保険** | これまでは確定した区切りも貼らずに黙って終えていた。今は [`TranscriptPipeline.giveUp()`](../src/main/transcript-pipeline.ts) で確定待ちをやめ、確定した区間だけで `finalize()` して貼る（補正は締切まで待つ）。ピルに「最後の部分の文字起こしが返りませんでした。確定した分を貼りました（音声は履歴に残しました）」。1 つも確定していなければ「文字起こしが返りませんでした。音声を履歴に残しました」 |
+| **接続エラー・切断** | [`recording.ts`](../src/main/recording.ts) の `failSession()`。**録音中**なら、確定した区間の文（補正が済んでいれば補正後）と音声を履歴に残し、貼らない（話している最中なので）。ピルに「接続が切断されました。途中までの文を残しました（トレイの「最近の結果」）」。**確定処理中**（停止後）なら、8 秒を待たずに確定待ちをやめて確定した分を貼る。確定がそろった後のエラーは無視して最後まで貼る（補正と貼り付けは接続を使わない）。終わったセッションの接続から届く遅れのイベントは無視する（`pipeline === sessionPipeline` で確かめる） |
+| **区切りの失敗** | `...transcription.failed` は `onSegmentFailed` で受け、空の区間として確定させて数える。ピルに「一部を聞き取れませんでした（音声は履歴に残します）」のチップ。停止後は聞き取れた分を貼り、音声を残す |
+| **音声を残す** | 新規 [`recovery.ts`](../src/main/recovery.ts) の `AudioKeeper`。録音中の PCM（24kHz・16bit・mono）をメモリに持つ（24MiB ≒ 8.7 分まで。超えた分は捨てる）。失敗したとき（途中まで・失敗）だけ履歴に渡す。0.3 秒より短ければ残さない |
+| **文字起こしし直す** | `transcribeFile()`。WAV の頭（44 バイト）を付け、multipart を自前で組んで `POST /v1/audio/transcriptions` に送る（`gpt-transcribe`、`languages[]`、用語辞書の表記を `keywords[]`、`response_format=json`、120 秒で打ち切り）。結果に辞書の置換と、ディクテーションで AI 補正が ON なら補正（全文 1 回、プロジェクトのファイル名は渡さない）をかけ、履歴を「文字起こしし直し」に書き換えて音声を消す。トレイからなら結果をクリップボードに入れ、ピルに「文字起こしし直しました。⌘V で貼れます」（前面のアプリが変わっているかもしれないので、勝手には貼らない）。音声編集の指示は書き換えに使わず、指示の文だけ残す。新規 [`history-actions.ts`](../src/main/history-actions.ts) |
+| **貼る前の許可の確認** | [`text-injector.ts`](../src/main/text-injector.ts) の `pasteOrCopy()`。macOS でアクセシビリティの許可がなければ、キーを送らずクリップボードに入れ、ピルに「アクセシビリティの許可がないので貼れませんでした。⌘V で貼ってください」。録音・トレイ・ホットキーの貼り付けで使う |
+| **音声編集の失敗** | 書き換えに失敗したら、話した指示を履歴に残す（これまでは消えていた）。文字起こしが欠けたら（途中まで・区切りの失敗）、欠けた指示で選択範囲を書き換えないよう編集せず、指示と音声を残す |
+| **履歴** | 新規 [`history.ts`](../src/main/history.ts)。1 件は日時・モード・録音を始めたときの前面のアプリの名前（`lsappinfo` の `LSDisplayName`。macOS だけ）・文字起こしの生の文・貼った文・結果（貼った / 貼れずクリップボードへ / 途中まで / 失敗 / 文字起こしし直し）・理由・音声の長さ（[`shared/history.ts`](../src/shared/history.ts)）。中断（Esc）と何も話さなかった録音は残さない。`userData/history.bin` に API キーと同じ `safeStorage` で暗号化して書く。音声は `userData/recovery/<id>.bin`（PCM を暗号化）。音声は新しい 3 件・3 日まで（回線が悪いと続けて失敗しやすいので、03 の「直近 1 件」から広げた）。書き終えるまでは音声をメモリにも持つ。一時ファイルに書いてから置き換え、書く順番は呼んだ順。読めない・形の崩れた項目は落とす。OS の暗号化が使えなければ平文では書かず、メモリだけに持つ |
+| **設定** | 設定の「一般」→「履歴」（新規 [`HistoryGroup.tsx`](../src/renderer/src/views/settings/HistoryGroup.tsx)）。`AppConfig.historyEnabled`（既定 `true`）、`historyMax`（20 / 50 / 100 / 200、既定 50）、「履歴を開く…」「すべて消す」。OFF にして保存すると、ディスクの履歴と音声を消し、kotodama を終了するまでメモリにだけ持つ（トレイから貼れる・文字起こしし直せる）。ON に戻すとメモリの分を書く |
+| **トレイ** | [`tray.ts`](../src/main/tray.ts) に「最近の結果」。新しい 5 件を「12:03  先頭 30 文字」で並べ、選ぶと 150ms 待ってから（メニューが閉じて前のアプリに戻るのを待つ）前面のアプリに貼る。途中までは「途中まで: …」、音声があれば「音声から文字起こしし直す（45 秒）」の行。録音の開始から貼り付けまでの間は押せない（クリップボードを使うので、録音中のコピーの見張りとぶつかる）。末尾に「履歴を開く…」。履歴が変わるたびにメニューを作り直す |
+| **履歴の画面** | 新規 [`HistoryView.tsx`](../src/renderer/src/views/HistoryView.tsx)（`#history`、`openHistoryWindow()`）。新しい順に、日時・アプリ・音声編集の印・結果の札・理由・文。「文字起こしの生の文」で切り替え、コピー・削除・音声から文字起こしし直す（失敗したら理由を出す）・すべて消す。履歴が変わると main が送り直す（IPC `history:changed`。設定と履歴の画面にだけ送る） |
+| **最後の結果をもう一度貼る** | 設定の「ホットキー」に任意のホットキー（`AppConfig.pasteLastHotkey`、既定は空 = 使わない）。押すと、貼れる文のある最新の履歴を貼る。押した修飾キーが混ざらないよう 350ms 待つ。録音のホットキーと同じキーは保存時に止める。[`hotkeys.ts`](../src/main/hotkeys.ts) は 2 つを登録し、外すのは自分で登録したキーだけにした（これまでは `unregisterAll()` で、録音中に保存すると Escape も外れていた） |
+| **ピルの知らせ** | 録音の外で出す知らせ（IPC `overlay:notice`、`showOverlayNotice()`）。文字起こしし直しの途中と結果。5 秒で消す。録音を始めたら消す |
+
+**確かめたこと**
+
+- `npm run typecheck` と `npm run build` が通る
+- `recording.ts` を、接続・貼り付け・画面だけ偽物にして動かし、13 場面で、貼った文・履歴・計測ログ・ピルの文を確かめた（35 項目、すべて期待どおり）。ふつうに貼る、停止後 8 秒返らない（確定した分を貼る・音声を残す・`timeout`）、録音中に切断（貼らずに途中までと音声を残す）、接続中の API キーのエラー（履歴なし・キーを伏せる）、確定処理中の切断（8 秒待たずに確定した分を貼る）、確定後のエラー（無視して貼る）、区切りの失敗（チップ・聞き取れた分を貼る）、許可なし（`copied`）、Esc（何も残さない・`cancel`）、無言（`empty`）、接続が開かないまま停止（音声を残す）、音声編集の指示が欠けた（編集しない）・編集の失敗（指示を残す）・成功
+- 履歴の保存（30 項目）: 暗号化して書く（平文が見えない）、再起動後に読める、件数と音声の上限・期限、書き換え・削除・すべて消すでファイルも消える、OFF でディスクから消してメモリに残す・ON で書き戻す、壊れたファイル・危ない id を落とす、暗号化が使えないときはメモリだけ、書き終える前でも音声を読める
+- 履歴の操作（22 項目）: 最新の貼れる結果を貼る（350ms 待つ）、トレイから貼る（150ms 待つ）、録音中は貼らない、許可がなければ知らせる、文字起こしし直し（辞書・AI 補正・音声を消す・クリップボードと知らせ）、失敗しても音声を残す、画面からはクリップボードを使わない、音声編集の指示は補正しない、2 回押しても 1 回だけ送る
+- ファイル文字起こし（19 項目）を手元の偽の API で確かめた: WAV の頭、multipart（モデル・`languages[]`・日本語の `keywords[]`・ファイル）、エラー文（キーを伏せる）、JSON でない応答、接続できない。Electron 本物の `net.fetch` でも、Buffer の本文で 144,795 バイトが壊れずに届いた
+- 区切りの管理（確定待ちをやめる・失敗を数える・今ある文）、トレイの行（30 文字・途中まで・文字起こしし直し・5 件・Windows の &）、計測ログ（停止前のエラー・キーを伏せる）を例で確かめた（30 項目）。トレイのメニューを Electron で組み立てられる
+- 履歴の画面・設定の「一般」「ホットキー」・ピルを偽の API で描いて画面写しで見た。文字起こしし直し（最中の表示・失敗の理由）、生の文の切り替え、コピー、同じホットキーで保存を止める、件数・ON/OFF・ホットキーの保存
+
+**未確認**
+
+- 03 の完了条件: ネットワークを切って録音して止めると、エラーが出て、確定済みの文が履歴に残るか。残した音声から文字起こしし直せるか。失敗が計測ログに残るか
+- 03 の完了条件: 3 回話したあと、トレイから 2 回前の結果を選ぶと、前面のアプリに貼られるか（トレイのメニューを閉じたあと、前のアプリに入力が戻るか。Windows は特に未確認）
+- 本物の `gpt-transcribe` の応答・精度・待ち時間（API キーで送っていない）。`languages[]` と `keywords[]` を受け付けるか
+- 本物の切断（Wi-Fi を切る）で、ws がどのイベントを出し、どの文がピルに出るか
+- 本物の `safeStorage` で履歴が読み書きできるか（API キーで使っているので動く見込み）
+- 「最後の結果をもう一度貼る」で、350ms より長く修飾キーを押していたときに、別の操作にならないか
+
 ### UX
 
 - **delta プレビューの精度**: 現状は delta を連結表示。確定前テキストの扱い（差分更新 vs 全文置換）は API イベント次第で要調整
@@ -475,7 +527,7 @@ npm run dev
 ### 技術
 
 - **completed 方式のみ**: 区間ごとに確定・補正し、停止後に一括貼り付け。話しながら逐次貼り付けは未実装
-- **WebSocket 再接続**の明示的ポリシー（ネットワーク瞬断）
+- **WebSocket 再接続**の明示的ポリシー（ネットワーク瞬断）。2026-12-15 から、切れたら途中までの文と音声を履歴に残す（§8「話した内容を失わない・履歴と再貼り付け」）。録音中につなぎ直して続けることはしない
 - **GA イベント名**: 接尾辞 `endsWith` で吸収中。公式ドキュメントと突合して固定名にしてもよい
 - **Electron 42 / vite 7**: electron-vite 5 は vite 8 非対応。package.json は vite ^7 固定
 - **README の `npm run rebuild`**: nut.js は N-API プリビルトで rebuild 不要な環境あり（"No native modules found" は正常なことも）

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { AppConfig, getDefaultConfig } from '@shared/ipc'
 import { sanitizeDictionary } from '@shared/dictionary'
 import { sanitizeProjectFolders } from '@shared/project'
+import { sanitizeHistoryMax } from '@shared/history'
 
 function apiKeyPath(): string {
   return join(app.getPath('userData'), 'apikey.bin')
@@ -46,6 +47,8 @@ export function loadConfig(): AppConfig {
     // 手で編集した config.json の不正な語（API がセッションごと拒否する文字など）を使わないよう落とす
     merged.dictionary = sanitizeDictionary(merged.dictionary)
     merged.projectFolders = sanitizeProjectFolders(merged.projectFolders)
+    merged.historyMax = sanitizeHistoryMax(merged.historyMax)
+    if (typeof merged.pasteLastHotkey !== 'string') merged.pasteLastHotkey = ''
     // 判定は保存ファイル側。マージ後だと defaults の rev で寄せ済みに見える。
     if (parsed.modelCatalogRev == null) {
       merged.model = defaults.model

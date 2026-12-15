@@ -1,6 +1,12 @@
 /**
  * 録音セッションのライフサイクル管理。
  * 状態（recording / currentState / sttSession）をこのモジュールが所有する。
+ *
+ * 話した内容を失わない（補強 1）:
+ * - 停止後に文字起こしが返らない（8 秒）・確定処理中に接続が切れたときは、確定した区間だけ貼って知らせる
+ * - 録音中に接続が切れた・エラーになったときは、確定した区間の文と音声を履歴に残して知らせる
+ * - 貼れなかったセッションも計測ログに outcome を付けて残す
+ * 結果は履歴（history.ts）に残し、トレイから貼り直せる（補強 4）
  */
 import { globalShortcut } from 'electron'
 import { basename } from 'node:path'
@@ -10,26 +16,41 @@ import {
   CorrectionWait,
   IPC,
   LongRecordingAction,
+  RecordingMode,
   RecordingState,
   RecordingStatePayload
 } from '@shared/ipc'
+import type { HistoryOutcome } from '@shared/history'
 import type { DictionaryEntry } from '@shared/dictionary'
 import { sttKeywords } from '@shared/models'
 import { loadApiKey, loadConfig } from './store'
 import { createSttAdapter, SttSession } from './realtime'
-import { injectText } from './text-injector'
+import { pasteOrCopy } from './text-injector'
 import { TranscriptPipeline } from './transcript-pipeline'
-import { LatencyTrace } from './latency'
+import { LatencyTrace, type SessionOutcome } from './latency'
 import { preconnectChat } from './chat'
 import { captureSelectionIfAny } from './selection'
 import { ClipboardWatcher } from './clipboard-watch'
 import { learnFromSession } from './term-learning'
 import { resolveProject, type ProjectResolution } from './project-terms'
+import { getFrontApp, type FrontApp } from './front-app'
+import { addHistory } from './history'
+import { AudioKeeper, maskSecrets } from './recovery'
 import type { ProjectFilesPrompt } from './post-process'
 import { applyVoiceEdit } from './voice-edit'
 import { setCtrlKeyMode } from './global-keys'
 import { ensureMicrophoneAccess, runMacPermissionOnboarding } from './permissions'
-import { broadcast, closeLongRecordingDialog, hideOverlay, openLongRecordingDialog, openSettingsWindow, sendToggle, showOverlay } from './windows'
+import {
+  broadcast,
+  clearOverlayNotice,
+  closeLongRecordingDialog,
+  hideOverlay,
+  isOverlayNoticeShowing,
+  openLongRecordingDialog,
+  openSettingsWindow,
+  sendToggle,
+  showOverlay
+} from './windows'
 import { updateTray } from './tray'
 
 let sttSession: SttSession | null = null
@@ -53,6 +74,18 @@ let sessionFinisher: (() => Promise<void>) | null = null
 let firstPcmHandler: (() => void) | null = null
 /** 録音中のコピーを見張る（設定「録音中のコピーを文に添える」が ON のディクテーションだけ） */
 let clipWatcher: ClipboardWatcher | null = null
+/** このセッションの音声。失敗したときに履歴へ残し、あとで文字起こしし直せるようにする（補強 1） */
+let sessionAudio: AudioKeeper | null = null
+/** このセッションを履歴に残すときの情報 */
+let sessionRecord: SessionRecord | null = null
+
+interface SessionRecord {
+  /** 録音を始めた時刻（エポック ms） */
+  at: number
+  mode: RecordingMode
+  /** 録音を始めたときに前面にあったアプリ */
+  app: Promise<FrontApp | null>
+}
 
 /** 24kHz / 16bit / mono の 1 秒あたりのバイト数 */
 const PCM_BYTES_PER_SEC = 48000
@@ -70,7 +103,7 @@ const CORRECTION_BUDGET_MS: Record<CorrectionWait, number> = {
   quality: 3500,
   fast: 1000
 }
-/** 停止後に STT の確定が来ないときの保険 */
+/** 停止後に STT の確定が来ないときの保険。過ぎたら確定した区間だけで貼る */
 const FINALIZE_TIMEOUT_MS = 8000
 /** 前面のプロジェクトを調べる上限。超えたらファイル名なしで補正する（補正を待たせ続けない） */
 const PROJECT_LOOKUP_TIMEOUT_MS = 3000
@@ -94,10 +127,18 @@ export function getCurrentState(): RecordingState {
   return currentState
 }
 
+/** 録音の開始から貼り付けまでの間か。この間はトレイ・ホットキーから履歴を貼らない（クリップボードを使うため） */
+export function isSessionActive(): boolean {
+  return (
+    recording || starting || currentState === 'connecting' || currentState === 'recording' || currentState === 'finalizing'
+  )
+}
+
 /** PCM を STT セッションへ転送する。 */
 export function appendAudio(chunk: ArrayBuffer): void {
   if (!sttSession) return
   appendedBytes += chunk.byteLength
+  sessionAudio?.push(chunk)
   sttSession.appendAudio(chunk)
   if (firstPcmHandler) {
     const handler = firstPcmHandler
@@ -150,7 +191,10 @@ function stopClipWatcher(): void {
 }
 
 /** 前面のエディタで開いているプロジェクトを調べる（感動 D）。失敗・時間切れは null */
-function lookUpProject(folders: readonly string[]): Promise<ProjectResolution | null> {
+function lookUpProject(
+  folders: readonly string[],
+  frontApp: Promise<FrontApp | null>
+): Promise<ProjectResolution | null> {
   let timer: ReturnType<typeof setTimeout> | null = null
   const timeout = new Promise<null>((resolve) => {
     timer = setTimeout(() => {
@@ -158,7 +202,7 @@ function lookUpProject(folders: readonly string[]): Promise<ProjectResolution | 
       resolve(null)
     }, PROJECT_LOOKUP_TIMEOUT_MS)
   })
-  const lookup = resolveProject(folders).catch((err) => {
+  const lookup = resolveProject(folders, frontApp).catch((err) => {
     console.warn('[kotodama] project lookup failed:', err instanceof Error ? err.message : err)
     return null
   })
@@ -232,8 +276,14 @@ export function handleLongRecordingResponse(action: LongRecordingAction): void {
 
 /**
  * セッション後始末。全経路がここを通り recording 固着を防ぐ。
+ * outcome は計測ログに残す結果（貼ったセッションは finishSession が書き済みなので、ここでは書かれない）
  */
-function teardownSession(finalState: RecordingState, message?: string): void {
+function teardownSession(finalState: RecordingState, message: string | undefined, outcome: SessionOutcome): void {
+  if (trace && outcome !== 'ok') {
+    // どの段階で終わったか（接続中・録音中・確定処理中）
+    trace.setMeta({ stage: currentState })
+    trace.report(outcome, finalState === 'error' ? message : undefined)
+  }
   clearLongRecordingTimers()
   globalShortcut.unregister('Escape')
   stopClipWatcher()
@@ -249,6 +299,8 @@ function teardownSession(finalState: RecordingState, message?: string): void {
   pipeline?.abort()
   pipeline = null
   trace = null
+  sessionAudio = null
+  sessionRecord = null
   recording = false
   sttSession?.close()
   sttSession = null
@@ -258,7 +310,8 @@ function teardownSession(finalState: RecordingState, message?: string): void {
   // エラー時は 6 秒後にピルを隠す
   if (finalState === 'error') {
     console.error('[kotodama] session error:', message ?? '(詳細不明)')
-    setTimeout(() => currentState === 'error' && hideOverlay(), 6000)
+    // 知らせ（文字起こしし直しの結果など）を出していたら、それが消すまで隠さない
+    setTimeout(() => currentState === 'error' && !isOverlayNoticeShowing() && hideOverlay(), 6000)
   } else {
     hideOverlay()
   }
@@ -266,6 +319,69 @@ function teardownSession(finalState: RecordingState, message?: string): void {
   // 次のセッションへ持ち越さないようクリアする（上の setState より後なので、
   // このセッションの最終状態は編集モードのまま renderer へ届く）
   editOriginalText = null
+}
+
+/** 履歴に残す（補強 4）。文も音声もなければ何もしない。アプリの名前を待つので少し遅れて入る */
+function saveHistory(
+  record: SessionRecord,
+  fields: { raw: string; text: string; outcome: HistoryOutcome; note: string | null },
+  pcm: Buffer | null
+): void {
+  if (!fields.raw.trim() && !fields.text.trim() && !pcm) return
+  void record.app.then((app) => {
+    try {
+      addHistory(
+        {
+          at: record.at,
+          mode: record.mode,
+          app: app ? app.name || app.bundleId : null,
+          raw: fields.raw,
+          text: fields.text,
+          outcome: fields.outcome,
+          note: fields.note ? maskSecrets(fields.note) : null
+        },
+        pcm
+      )
+    } catch (err) {
+      console.warn('[kotodama] history: could not add:', err instanceof Error ? err.message : err)
+    }
+  })
+}
+
+/**
+ * 録音中・接続中のエラー（接続が切れた・API のエラー・マイクの初期化に失敗）。
+ * 確定した区間の文と音声を履歴に残してから後始末する（話した分を捨てない）。
+ * 停止後（確定処理中）のエラーは、確定待ちをやめて finishSession に確定した分を貼らせる
+ */
+function failSession(message: string): void {
+  const active = pipeline
+  if (currentState === 'finalizing' && active && !active.isAborted) {
+    if (active.settled) {
+      // 文字起こしは確定済み。補正と貼り付けは接続を使わないので、そのまま続ける
+      console.warn(`[kotodama] ignoring an error after transcription completed: ${message}`)
+    } else if (active.giveUp('error', message)) {
+      console.warn(`[kotodama] transcription incomplete (${message}), finishing with completed segments`)
+    }
+    return
+  }
+  const record = sessionRecord
+  let rescued = ''
+  if (active && record) {
+    const raw = active.rawText()
+    // 音声編集の指示は、途中までだと書き換えに使えない。指示と音声だけ残す
+    const text = record.mode === 'edit' ? '' : active.currentText()
+    const pcm = sessionAudio?.take() ?? null
+    if (text || raw || pcm) {
+      saveHistory(record, { raw, text, outcome: text ? 'partial' : 'failed', note: message }, pcm)
+      trace?.setMeta({ rescued: 'history' })
+      rescued = text ? '。途中までの文を残しました（トレイの「最近の結果」）' : '。音声を残しました（トレイの「最近の結果」）'
+      console.log(`[kotodama] rescued to history: ${text.length} chars, audio ${pcm ? `${(pcm.length / PCM_BYTES_PER_SEC).toFixed(1)}s` : 'none'}`)
+    }
+  }
+  // 計測ログには元のエラー文だけを残す（ピルに出す文は救った内容を足したもの）
+  trace?.setMeta({ stage: currentState })
+  trace?.report('error', message)
+  teardownSession('error', `${message}${rescued}`, 'error')
 }
 
 async function startRecording(): Promise<void> {
@@ -297,10 +413,12 @@ async function startRecording(): Promise<void> {
   void runMacPermissionOnboarding()
 
   const config = loadConfig()
-  // 前面のエディタで開いているプロジェクトのファイル名を AI 補正に渡す（感動 D）。開始を待たせないよう並行して調べる。
+  // 前面のアプリ。履歴に出す名前（補強 4）と、プロジェクト選び（感動 D）に使う。開始を待たせないよう並行して調べる
+  const frontApp = getFrontApp().catch(() => null)
+  // 前面のエディタで開いているプロジェクトのファイル名を AI 補正に渡す（感動 D）。
   // 選択の検出（Cmd+C）より前に始め、前面のアプリとウィンドウが変わらないうちに読む
   const projectLookup =
-    config.llmCorrection && config.projectFolders.length ? lookUpProject(config.projectFolders) : null
+    config.llmCorrection && config.projectFolders.length ? lookUpProject(config.projectFolders, frontApp) : null
   // 選択テキストがあれば音声編集モードに入る。await を含むため recording=true より前に
   // 済ませる（recording=true から adapter.connect までは同期で通す必要がある）
   editOriginalText = config.voiceEditEnabled ? await captureSelectionIfAny() : null
@@ -312,6 +430,12 @@ async function startRecording(): Promise<void> {
   recording = true
   setCtrlKeyMode('stop')
   appendedBytes = 0
+  // 前の録音のあとに出していた知らせ（文字起こしし直しの結果など）は、録音の表示に置き換える
+  clearOverlayNotice(false)
+  const record: SessionRecord = { at: Date.now(), mode: editOriginalText ? 'edit' : 'dictate', app: frontApp }
+  const audio = new AudioKeeper()
+  sessionRecord = record
+  sessionAudio = audio
   // Escape で中断できるようにする（best-effort）
   globalShortcut.register('Escape', () => cancelRecording())
   setState('connecting')
@@ -394,10 +518,20 @@ async function startRecording(): Promise<void> {
     onDelta: (itemId, text) => sessionPipeline.onDelta(itemId, text),
     onCompleted: (itemId, text) => sessionPipeline.onCompleted(itemId, text),
     onCommitEmpty: () => sessionPipeline.onCommitEmpty(),
-    onError: (message) => teardownSession('error', message),
+    // 聞き取れなかった区切りがあることをピルに出す（音声は履歴に残すので、文字起こしし直せる）
+    onSegmentFailed: (itemId) => {
+      sessionPipeline.onFailed(itemId)
+      if (pipeline === sessionPipeline) broadcast(IPC.segmentFailures, sessionPipeline.failedCount)
+    },
+    // 終わったセッションの接続から届く遅れのイベントで、次のセッションを止めない
+    onError: (message) => {
+      if (pipeline === sessionPipeline) failSession(message)
+    },
     onClose: () => {
-      // 正常終了時は recording=false 済み。録音中の予期しない切断のみ後始末する。
-      if (recording) teardownSession('error', '接続が切断されました')
+      // 自分で閉じたとき（後始末の後）は pipeline が替わっている。録音中・確定処理中の予期しない切断だけ扱う
+      if (pipeline === sessionPipeline && (recording || currentState === 'finalizing')) {
+        failSession('接続が切断されました')
+      }
     }
   })
   sttSession = session
@@ -430,7 +564,8 @@ async function startRecording(): Promise<void> {
   }
   sendToggle(true)
 
-  // 停止後の後半（commit → 確定待ち → 補正 → 貼り付け）はこのセッションの値で実行する
+  // 停止後の後半（commit → 確定待ち → 補正 → 貼り付け）はこのセッションの値で実行する。
+  // 思わぬ例外で「確定処理中」のまま止まらないよう、最後は必ず後始末する
   sessionFinisher = () =>
     finishSession(
       session,
@@ -441,8 +576,15 @@ async function startRecording(): Promise<void> {
       apiKey,
       usesLlm,
       dictionary,
-      sessionProject
-    )
+      sessionProject,
+      record,
+      audio
+    ).catch((err) => {
+      console.error('[kotodama] finishing the session failed:', err)
+      if (pipeline === sessionPipeline) {
+        teardownSession('error', err instanceof Error ? err.message : '確定処理に失敗しました', 'error')
+      }
+    })
 }
 
 async function stopRecording(): Promise<void> {
@@ -464,8 +606,15 @@ async function stopRecording(): Promise<void> {
     onAudioEnd()
   }, AUDIO_END_FALLBACK_MS)
 
-  // completed が来ない場合のタイムアウト保険（確定がそろった時点で止める）
-  finalizeTimer = setTimeout(() => teardownSession('idle'), FINALIZE_TIMEOUT_MS)
+  // 文字起こしが返らないときの保険（確定がそろった時点で止める）。過ぎたら確定した区間だけで貼る（finishSession）
+  finalizeTimer = setTimeout(() => {
+    finalizeTimer = null
+    if (pipeline?.giveUp('timeout', '最後の部分の文字起こしが返りませんでした')) {
+      console.warn(
+        `[kotodama] transcription did not complete in ${FINALIZE_TIMEOUT_MS}ms after stop, finishing with completed segments`
+      )
+    }
+  }, FINALIZE_TIMEOUT_MS)
 }
 
 /** renderer がマイクを止め、最後の PCM を送り終えた合図。停止処理中なら後半へ進む。 */
@@ -495,9 +644,13 @@ function correctionDeadline(
   return lastStart === null ? min : Math.max(min, lastStart + CORRECTION_BUDGET_MS[wait])
 }
 
+/** 貼れなかったとき（アクセシビリティの許可がない）にピルへ出す文 */
+const COPIED_MESSAGE = 'アクセシビリティの許可がないので貼れませんでした。⌘V で貼ってください'
+
 /**
  * 停止後の後半。必要なときだけ commit し、全区間の確定を待って貼り付ける。
- * teardown（キャンセル・エラー・タイムアウト）されたら pipeline.isAborted で気づいて何もしない。
+ * teardown（キャンセル・エラー）されたら pipeline.isAborted で気づいて何もしない。
+ * 文字起こしが最後まで返らなかった（giveUp）・一部を聞き取れなかったときは、確定した区間だけ貼って音声を履歴に残す
  */
 async function finishSession(
   session: SttSession,
@@ -508,7 +661,9 @@ async function finishSession(
   apiKey: string,
   usesLlm: boolean,
   dictionary: readonly DictionaryEntry[],
-  sessionProject: Promise<ProjectFilesPrompt | null> | null
+  sessionProject: Promise<ProjectFilesPrompt | null> | null,
+  record: SessionRecord,
+  audio: AudioKeeper
 ): Promise<void> {
   sessionTrace.mark('audioEnd')
   sessionTrace.setMeta({ audio: `${(appendedBytes / PCM_BYTES_PER_SEC).toFixed(1)}s` })
@@ -530,13 +685,18 @@ async function finishSession(
 
   await sessionPipeline.whenAllCompleted()
   if (sessionPipeline.isAborted) return
-  // 確定がそろえば保険タイマーは不要。後処理中に発火すると貼り付け前に後始末されてしまう
+  // 確定がそろえば保険タイマーは不要
   clearFinalizeTimer()
   sessionTrace.mark('sttDone')
+  /** 文字起こしが最後まで返らなかった理由（時間切れ・接続が切れた）。最後まで返ったなら null */
+  const gaveUp = sessionPipeline.gaveUp
+  const failedSegments = sessionPipeline.failedCount
+  const incomplete = gaveUp !== null || failedSegments > 0
   // 区間が分かれない・切れすぎるときに閾値を調整するための材料
   const vad = session.vadStats()
   sessionTrace.setMeta({
     segments: sessionPipeline.segmentCount,
+    failedSegments: failedSegments || undefined,
     vadAutoCommits: vad.autoCommits,
     vadNoiseDb: vad.noiseDb,
     vadMedianDb: vad.medianDb,
@@ -545,60 +705,119 @@ async function finishSession(
     vadSpeechPct: vad.speechRatio,
     vadThresholdDb: vad.thresholdDb
   })
+  /** 足りない理由（履歴とピルに出す） */
+  const missing = gaveUp ? gaveUp.message : '一部の区切りを聞き取れませんでした'
+  /** 計測ログの結果。貼れたかどうかは後で決める */
+  const incompleteOutcome: SessionOutcome = gaveUp ? gaveUp.outcome : 'partial'
 
+  let text: string
+  let raw: string
+  if (editOriginal) {
+    raw = sessionPipeline.rawText()
+    if (incomplete) {
+      // 指示の一部が欠けたまま書き換えると、選択範囲を意図しない形に変えてしまう。編集せず、指示と音声を残す
+      const pcm = audio.take()
+      saveHistory(record, { raw, text: '', outcome: 'failed', note: missing }, pcm)
+      sessionTrace.report(incompleteOutcome, missing)
+      teardownSession('error', `${missing}。編集せず、${pcm ? '音声' : '指示'}を履歴に残しました`, incompleteOutcome)
+      return
+    }
+    if (!raw) {
+      teardownSession('idle', undefined, 'empty')
+      return
+    }
+    const endEdit = sessionTrace.startCorrection()
+    const result = await applyVoiceEdit(editOriginal, raw, apiKey, config, dictionary)
+    const edited = result?.content ?? null
+    endEdit(edited ? 'ok' : 'failed', result?.serviceTier)
+    sessionTrace.mark('llmDone')
+    if (sessionPipeline.isAborted) return
+    // 失敗時は貼り付けない（選択範囲を壊さない）。話した指示は履歴に残す
+    if (!edited) {
+      saveHistory(record, { raw, text: '', outcome: 'failed', note: 'テキストの編集に失敗しました' }, null)
+      sessionTrace.report('error', 'テキストの編集に失敗しました')
+      teardownSession('error', 'テキストの編集に失敗しました（指示は履歴に残しました）', 'error')
+      return
+    }
+    text = edited
+  } else {
+    text = await sessionPipeline.finalize(
+      correctionDeadline(config.correctionWait, sessionTrace, sessionPipeline)
+    )
+    if (sessionPipeline.isAborted) return
+    raw = sessionPipeline.rawText()
+    // 試作の使われ方を見るため（コピーを添えた数）
+    if (config.clipboardRefs) sessionTrace.setMeta({ clips: sessionPipeline.clipCount })
+    if (!text) {
+      if (incomplete) {
+        // 1 つも返らなかった。音声を残して、あとで文字起こしし直せるようにする
+        const reason =
+          gaveUp?.outcome === 'error' ? gaveUp.message : gaveUp ? '文字起こしが返りませんでした' : '聞き取れませんでした'
+        const pcm = audio.take()
+        saveHistory(record, { raw, text: '', outcome: 'failed', note: reason }, pcm)
+        if (pcm) sessionTrace.setMeta({ rescued: 'history' })
+        sessionTrace.report(incompleteOutcome, reason)
+        teardownSession('error', pcm ? `${reason}。音声を履歴に残しました` : reason, incompleteOutcome)
+        return
+      }
+      teardownSession('idle', undefined, 'empty')
+      return
+    }
+  }
+
+  let delivered: 'pasted' | 'copied'
   try {
-    let text: string
-    if (editOriginal) {
-      const instruction = sessionPipeline.rawText()
-      if (!instruction) {
-        teardownSession('idle')
-        return
-      }
-      const endEdit = sessionTrace.startCorrection()
-      const result = await applyVoiceEdit(editOriginal, instruction, apiKey, config, dictionary)
-      const edited = result?.content ?? null
-      endEdit(edited ? 'ok' : 'failed', result?.serviceTier)
-      sessionTrace.mark('llmDone')
-      if (sessionPipeline.isAborted) return
-      // 失敗時は貼り付けない（選択範囲を壊さない）
-      if (!edited) {
-        teardownSession('error', 'テキストの編集に失敗しました')
-        return
-      }
-      text = edited
-    } else {
-      text = await sessionPipeline.finalize(
-        correctionDeadline(config.correctionWait, sessionTrace, sessionPipeline)
-      )
-      if (sessionPipeline.isAborted) return
-      // 試作の使われ方を見るため（コピーを添えた数）
-      if (config.clipboardRefs) sessionTrace.setMeta({ clips: sessionPipeline.clipCount })
-      if (!text) {
-        teardownSession('idle')
-        return
-      }
-    }
-    await injectText(text)
-    sessionTrace.mark('paste')
-    sessionTrace.setMeta({ chars: text.length })
-    // 使うほど言葉を覚える（感動 E）。LLM 補正の直し方を記録する。貼り付けの後なので待ち時間には入らない
-    if (!editOriginal && config.llmCorrection && config.termLearning) {
-      // プロジェクトのファイルへの直し（レコーディングのティーエス → @src/main/recording.ts）は辞書の語にしない
-      const project = sessionProject ? await sessionProject : null
-      const paths = project ? new Set(project.files.flatMap((f) => [f, basename(f)])) : null
-      const found = learnFromSession(
-        sessionPipeline.correctionSamples(),
-        dictionary,
-        paths ? (fix) => paths.has(fix.to.replace(/^@/, '')) : undefined
-      )
-      sessionTrace.setMeta({ learnedFixes: found })
-    }
-    sessionTrace.report()
+    delivered = await pasteOrCopy(text)
   } catch (err) {
-    teardownSession('error', err instanceof Error ? err.message : '貼り付けに失敗しました')
+    // キー送出に失敗した。文はクリップボードに入っている（貼り付けはクリップボードを経由する）
+    const message = err instanceof Error ? err.message : '貼り付けに失敗しました'
+    saveHistory(record, { raw, text, outcome: 'copied', note: message }, incomplete ? audio.take() : null)
+    sessionTrace.report('error', message)
+    teardownSession('error', `${message}（文はクリップボードに入っています）`, 'error')
     return
   }
-  teardownSession('idle')
+  sessionTrace.mark('paste')
+  sessionTrace.setMeta({ chars: text.length })
+
+  // 足りない分があれば、音声を残して文字起こしし直せるようにする
+  const pcm = incomplete ? audio.take() : null
+  const outcome: HistoryOutcome = incomplete ? 'partial' : delivered
+  const note = delivered === 'copied' ? 'アクセシビリティの許可がないので貼れませんでした' : incomplete ? missing : null
+  saveHistory(record, { raw, text, outcome, note }, pcm)
+  if (incomplete) {
+    sessionTrace.setMeta({ rescued: 'pasted' })
+    console.warn(`[kotodama] pasted ${text.length} chars from completed segments (${missing})`)
+  }
+
+  // 使うほど言葉を覚える（感動 E）。LLM 補正の直し方を記録する。貼り付けの後なので待ち時間には入らない
+  if (!editOriginal && config.llmCorrection && config.termLearning) {
+    // プロジェクトのファイルへの直し（レコーディングのティーエス → @src/main/recording.ts）は辞書の語にしない
+    const project = sessionProject ? await sessionProject : null
+    const paths = project ? new Set(project.files.flatMap((f) => [f, basename(f)])) : null
+    const found = learnFromSession(
+      sessionPipeline.correctionSamples(),
+      dictionary,
+      paths ? (fix) => paths.has(fix.to.replace(/^@/, '')) : undefined
+    )
+    sessionTrace.setMeta({ learnedFixes: found })
+  }
+
+  // 貼っている間に中断された（Esc）。貼った分は履歴に残した。後始末は済んでいて、次の録音が始まっているかもしれない
+  if (sessionPipeline.isAborted) return
+  if (delivered === 'copied') {
+    sessionTrace.report('copied')
+    teardownSession('error', COPIED_MESSAGE, 'copied')
+    return
+  }
+  if (incomplete) {
+    sessionTrace.report(incompleteOutcome, gaveUp?.message)
+    const kept = pcm ? '（音声は履歴に残しました）' : ''
+    const what = gaveUp ? '確定した分' : '聞き取れた分'
+    teardownSession('error', `${missing}。${what}を貼りました${kept}`, incompleteOutcome)
+    return
+  }
+  sessionTrace.report('ok')
+  teardownSession('idle', undefined, 'ok')
 }
 
 export async function toggleRecording(): Promise<void> {
@@ -606,10 +825,10 @@ export async function toggleRecording(): Promise<void> {
   else await startRecording()
 }
 
-/** 録音中断。録音中・停止処理中のどちらでも、結果は貼り付けない（補正も中断する）。 */
+/** 録音中断。録音中・停止処理中のどちらでも、結果は貼り付けない（補正も中断する）。履歴にも残さない */
 function cancelRecording(): void {
   if (!recording && currentState !== 'finalizing') return
-  teardownSession('idle')
+  teardownSession('idle', undefined, 'cancel')
 }
 
 /** Ctrl ダブルタップ用。finalizing 中は開始しない。 */
@@ -620,7 +839,7 @@ export function onCtrlKey(): void {
 
 /** renderer 側の音声初期化失敗をエラー表示する。 */
 export function failSessionWithAudioError(message: string): void {
-  teardownSession('error', `マイク/音声の初期化に失敗: ${message}`)
+  failSession(`マイク/音声の初期化に失敗: ${message}`)
 }
 
 export function closeSession(): void {

@@ -144,6 +144,34 @@ body {
   -webkit-box-orient: vertical;
 }
 
+/* 聞き取れなかった区切りがあることを示すチップ */
+.edit-chip--warn {
+  color: #ffd38a;
+}
+
+/* 録音の外で出す知らせ（文字起こしし直しの結果など） */
+.pill--notice-info .dot {
+  background: #f5a623;
+  animation: pulse 1.1s ease-in-out infinite;
+}
+
+.pill--notice-ok .dot {
+  background: #4cc47c;
+}
+
+.pill--notice-error .dot {
+  background: #ff4d4f;
+}
+
+.pill .partial.notice {
+  opacity: 1;
+  -webkit-line-clamp: 2;
+}
+
+.pill--notice-error .partial.notice {
+  color: #ffb4b4;
+}
+
 @keyframes pulse {
   0%,
   100% {

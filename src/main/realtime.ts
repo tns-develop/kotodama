@@ -10,8 +10,10 @@ export interface SttCallbacks {
   /** 音声バッファが 1 区間として確定した */
   onCommitted: (itemId: string) => void
   onDelta: (itemId: string, text: string) => void
-  /** 区間の文字起こしが確定した。文字起こしに失敗した区間は空文字で届く */
+  /** 区間の文字起こしが確定した */
   onCompleted: (itemId: string, text: string) => void
+  /** 区間の文字起こしに失敗した（onCompleted は呼ばない。受け取った側が空の区間として確定させる） */
+  onSegmentFailed: (itemId: string) => void
   /** commit が空振りした（音声が短すぎる） */
   onCommitEmpty: () => void
   onError: (message: string) => void
@@ -251,9 +253,9 @@ export class GptRealtimeWhisperAdapter implements SttAdapter {
         } else if (type.endsWith('input_audio_transcription.completed')) {
           cb.onCompleted(itemId, evt.transcript ?? '')
         } else if (type.endsWith('input_audio_transcription.failed')) {
-          // 失敗した区間を待ち続けないよう、空文字で確定扱いにする
+          // 失敗した区間を待ち続けないよう、受け取った側が空文字で確定扱いにする（失敗の数も数える）
           console.error('[kotodama] transcription failed:', evt.error?.message ?? '(詳細不明)')
-          cb.onCompleted(itemId, '')
+          cb.onSegmentFailed(itemId)
         } else if (type === 'error') {
           const message = evt.error?.message ?? 'Realtime API error'
           // 空 commit は「確定する音声がなかった」だけなので致命的エラーにしない

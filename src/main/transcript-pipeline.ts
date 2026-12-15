@@ -4,6 +4,9 @@
  * 無音で区切られた区間ごとに文字起こしが確定するので（vad.ts）、確定した区間から
  * すぐ LLM 補正を始める（録音中に補正が進む）。停止後は finalize() で締切まで補正を待ち、
  * 間に合わなかった区間はルール辞書補正の結果で埋めて連結する。
+ *
+ * 文字起こしが最後まで返らない（停止後の時間切れ・接続が切れた）ときは giveUp() で確定待ちをやめ、
+ * 確定した区間だけで finalize() する（補強 1。確定した文を捨てない）。
  */
 import { performance } from 'node:perf_hooks'
 import { AppConfig } from '@shared/ipc'
@@ -25,6 +28,8 @@ interface Segment {
   ordinal: number | null
   /** 確定テキスト。null は未確定 */
   raw: string | null
+  /** 文字起こしに失敗した区間（空文字で確定扱いにしている） */
+  failed: boolean
   /** ルール辞書補正後のテキスト（LLM 補正が間に合わないときに使う） */
   ruled: string
   /** LLM 補正の結果。null は未完了または失敗 */
@@ -89,6 +94,8 @@ export class TranscriptPipeline {
   private readonly clips: Clip[] = []
   private waiters: Array<() => void> = []
   private aborted = false
+  /** 確定待ちをやめた理由。null なら最後まで待っている */
+  private gaveUpReason: { outcome: 'timeout' | 'error'; message: string } | null = null
 
   constructor(private readonly opts: PipelineOptions) {}
 
@@ -102,6 +109,33 @@ export class TranscriptPipeline {
 
   get clipCount(): number {
     return this.clips.length
+  }
+
+  /** 文字起こしに失敗した区間の数 */
+  get failedCount(): number {
+    return this.segments.filter((s) => s.failed).length
+  }
+
+  /** 確定待ちをやめた理由（giveUp）。最後まで待てたなら null */
+  get gaveUp(): { outcome: 'timeout' | 'error'; message: string } | null {
+    return this.gaveUpReason
+  }
+
+  /** commit 済みの区間がすべて確定し、commit の応答待ちもない */
+  get settled(): boolean {
+    return this.isSettled()
+  }
+
+  /**
+   * 文字起こしが最後まで返らないので、確定待ちをやめる（停止後の時間切れ・接続が切れた）。
+   * whenAllCompleted() はすぐ返り、finalize() は確定した区間だけで文を作る。
+   * すでに確定がそろっている・中断済み・やめ済みなら何もしないで false
+   */
+  giveUp(outcome: 'timeout' | 'error', message: string): boolean {
+    if (this.aborted || this.gaveUpReason || this.isSettled()) return false
+    this.gaveUpReason = { outcome, message }
+    this.flushWaiters()
+    return true
   }
 
   /** commit を送った。応答（committed か空振り）が来るまで確定待ちに含める */
@@ -149,6 +183,13 @@ export class TranscriptPipeline {
     this.emitDisplay()
   }
 
+  /** 区間の文字起こしに失敗した。待ち続けないよう空文字で確定扱いにし、失敗の数に入れる */
+  onFailed(itemId: string): void {
+    if (this.aborted) return
+    this.ensure(itemId).failed = true
+    this.onCompleted(itemId, '')
+  }
+
   onCompleted(itemId: string, text: string): void {
     if (this.aborted) return
     const seg = this.ensure(itemId)
@@ -160,9 +201,9 @@ export class TranscriptPipeline {
     this.notify()
   }
 
-  /** commit 済みの区間がすべて確定し、commit の応答待ちもなくなったら resolve する */
+  /** commit 済みの区間がすべて確定し、commit の応答待ちもなくなったら（または確定待ちをやめたら）resolve する */
   whenAllCompleted(): Promise<void> {
-    if (this.isSettled()) return Promise.resolve()
+    if (this.isSettled() || this.gaveUpReason || this.aborted) return Promise.resolve()
     return new Promise((resolve) => this.waiters.push(resolve))
   }
 
@@ -228,7 +269,19 @@ export class TranscriptPipeline {
       }
     }
     if (anyCorrection) this.opts.trace.mark('llmDone')
+    return this.compose()
+  }
 
+  /**
+   * 今ある文（確定した区間の、補正が済んでいれば補正後、まだならルール辞書補正の結果）。補正は待たない。
+   * 録音中に接続が切れたとき、途中までの文を履歴に残すのに使う
+   */
+  currentText(): string {
+    return this.compose()
+  }
+
+  /** 確定した区間をつなぎ、録音中のコピーの番号と中身を添える */
+  private compose(): string {
     const done = this.segments.filter((s) => s.raw !== null)
     const { bySegment, unplaced } = this.clipNumbers(done)
     let text = joinSegments(
@@ -283,6 +336,7 @@ export class TranscriptPipeline {
         committed: false,
         ordinal: null,
         raw: null,
+        failed: false,
         ruled: '',
         corrected: null,
         correctionStartedAt: null,
