@@ -13,6 +13,7 @@
     "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
+    "check:keywords": "node scripts/check-stt-keywords.mjs",
     "rebuild": "electron-rebuild -f -w @nut-tree-fork/nut-js",
     "rebuild:all": "npm run rebuild && electron-rebuild -f -w uiohook-napi",
     "dist:mac": "electron-vite build && node scripts/app-version.mjs --builder --mac --publish never",

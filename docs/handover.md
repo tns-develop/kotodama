@@ -342,21 +342,27 @@ npm run dev
 | **辞書をまとめる場所** | [`recording.ts`](../src/main/recording.ts) の `startRecording()` の 1 か所。ここで決めた配列を STT・置換・補正・音声編集に渡す。感動 D・E の語はここで足す |
 | **上限と検査** | 100 件、1 語 40 文字、誤りやすい書き方は 1 件 5 個まで・それぞれ 2 文字以上（1 文字の置換は文を壊す）。`<` `>` 改行は受け付けない（keywords にあると API がセッションの設定ごと拒否する）。表記と誤りやすい書き方の重複は、英字の大文字小文字を区別せずに弾く。登録時（設定画面の `entryError()`）と `loadConfig()`（`sanitizeDictionary()`。手で編集した config.json の不正な語を落とす）で同じ検査を使う |
 | **文字起こしのヒント** | `sttKeywordFields()`（[`models.ts`](../src/shared/models.ts)、`sttLanguageFields()` と同じ形）が `session.update` の `audio.input.transcription.keywords` に表記を入れる。対応モデルは許可リストで持ち、今は `gpt-live-transcribe` だけ。`gpt-realtime-whisper` には送らない（公式に対応の記載がない）。送る直前にも `<` `>` 改行を除く。ログは接続時に `connecting: ... keywords=N`、`session.updated` を受けたら応答に載っている数を `session updated: keywords=N` |
+| **keywords を拒否されたとき**（2026-12-15 追加） | 語数の上限が分からないので、拒否されても録音を止めない（[`realtime.ts`](../src/main/realtime.ts)）。keywords を送るときだけ、`session.updated` を受けてから貯めた音声を送る（keywords を送らないときは今までどおり open 直後に送る）。応答待ちの間に `error` が来たら、1 回だけ keywords を外してやり直す。ソケットが開いていれば keywords なしの `session.update` を送り直し、拒否と一緒に閉じられたら keywords なしで張り直す（貯めた音声はまだ送っていないので、新しい接続でまとめて送る）。やり直しも拒否されたら今までどおりエラー。2 秒たっても応答がなければ、待たずに音声を送り始める。ログは `keywords rejected, retrying without keywords: <message> (<param>)`、張り直したら `reconnecting without keywords`。あわせて、`close()` のあとにソケットから届くエラー（接続中に Esc で止めたときに ws が出す "closed before the connection was established" など）は知らせないようにした |
 | **確実な置換** | `applyRuleDictionary(text, dictionary)`（[`post-process.ts`](../src/main/post-process.ts)）。組み込みの 4 件のあとに「誤りやすい書き方 → 表記」をかける。全部の書き方を長い順に 1 本の正規表現にまとめて 1 回で置換する（置換結果がまた置換される連鎖と、短い語が長い語の一部を先に壊すのを防ぐ）。英字は大文字小文字を区別せず、英数字・`_` の語の途中では置き換えない。区間の確定時にかかるので、LLM 補正が OFF でも打ち切られても効く。ピルの表示も確定した区間は置換後の文にした。音声編集の指示文にはかけない（「クベじゃなくて kube」の意味が変わるため） |
 | **用語集** | `withCustomRules(base, customPrompt, dictionary)` が system prompt の末尾に【用語集】（`- kube（クベ、キューブ）`）を付ける。並びは「固定部分 → 追加ルール → 用語集」で、変わりやすい部分ほど後ろ。録音ごとに変わる語（感動 D）を足すときはさらに後ろに置く。表記補正と音声編集の両方で使う |
 | **整える強さ** | `AppConfig.correctionLevel: 'notation' \| 'fillers' \| 'rewrite'`（表記だけ / フィラー除去 / 文を整える。既定 `notation`）。`post-process.ts` の `LEVEL_RULES` が、強さごとに【修正すべきこと】の末尾に足す項目と【してはいけないこと】を持つ。**`notation` の prompt は変更前の `SYSTEM_PROMPT` と 1 文字も同じ**（esbuild で書き出して比べた）。強さは設定でまれにしか変わらないので、強さごとに先頭からの文は固定される。フィラーはルール辞書では消さない（「あの」は指示語にもなる）。prompt の例文は、設定画面の例と確認用の例文とは別にした（例文の丸写しで通っても確認にならないため）。音声編集には関係しない |
-| **設定画面** | カテゴリ「辞書」（[`DictionaryPanel.tsx`](../src/renderer/src/views/settings/DictionaryPanel.tsx)）: 追加欄（Enter で追加。日本語変換を確定する Enter では追加しない）、一覧（編集・削除。編集中の ESC は設定画面を閉じずに編集だけやめる）、まとめて追加（1 行 1 語、`,` `、` タブ区切り。通らなかった行はエラー文と一緒に欄に残す）。「AI補正」の「文脈補正」に「整える強さ」（LLM 補正が OFF のときは無効表示）。辞書の変更も「保存」で反映する。「すべて初期値に戻す」は辞書を残す。`isSameConfig()` は配列を中身で比べるようにした。追加ルールの入力例から「くべ → kube」を外し、決まった語は辞書で登録するよう説明を足した |
-| **計測** | `latency.jsonl` に `keywords`（送った語数。0 でも書くので、この項目の有無で実装の前後を分けられる）、`dictTerms`（用語集の語数。LLM を使うときだけ）、`level`（ディクテーションで LLM 補正 ON のときだけ）を足した |
+| **設定画面** | カテゴリ「辞書」（[`DictionaryPanel.tsx`](../src/renderer/src/views/settings/DictionaryPanel.tsx)）: 追加欄（Enter で追加。日本語変換を確定する Enter では追加しない）、一覧（編集・削除。編集中の ESC は設定画面を閉じずに編集だけやめる）、まとめて追加（1 行 1 語、`,` `、` タブ区切り。通らなかった行はエラー文と一緒に欄に残す）。「AI補正」の「文脈補正」に「整える強さ」（LLM 補正が OFF のときは無効表示）。辞書の変更も「保存」で反映する。「すべて初期値に戻す」は辞書を残す。`isSameConfig()` は配列を中身で比べるようにした。**書きかけ**（2026-12-15 追加）: 追加欄・編集中の語・まとめて追加の欄は `SettingsView` が `DictionaryDraft` として持つ（カテゴリを切り替えても消えない）。「保存」のとき `pendingDraftMessage()` が書きかけを見つけたら、辞書の画面に切り替えてエラーを出し、保存しない（追加欄に何か入っている / 編集を開いて変えた / まとめて追加の欄に、まだ追加していない行がある。編集を開いただけ・エラーで残った行だけなら知らせない）。書きかけがある間はフッターに「未保存の変更があります」、サイドバーの「辞書」に印を出す。片付けたらエラーは消える。追加ルールの入力例から「くべ → kube」を外し、決まった語は辞書で登録するよう説明を足した |
+| **計測** | `latency.jsonl` に `keywords`（送った語数。0 でも書くので、この項目の有無で実装の前後を分けられる）、`dictTerms`（用語集の語数。LLM を使うときだけ）、`level`（ディクテーションで LLM 補正 ON のときだけ）を足した。2026-12-15 に `keywordsRejected`（拒否されてやり直したとき true。`keywords` は 0 にする）と `startReadyMs`（設定が通り音声を送り始めた時刻。keywords を送ったときの待ちの増え方を `startWsOpenMs` と比べる）を足した |
 
 **確かめたこと**
 
 - `npm run typecheck` と `npm run build` が通る（自動テストはない）
 - esbuild で書き出した関数に例文を通し、置換（連鎖しない・長い語が先・英字の境界と大文字小文字・正規表現の記号を含む語）、検査、まとめて追加、`sanitizeDictionary()`、keywords の組み立て（whisper には送らない）、用語集の位置、37 項目がすべて期待どおり
+- keywords を拒否されたときの動きを、手元の偽サーバー（`ws`）につないで確かめた。keywords なし（今までどおり open 直後に音声）、keywords が通る（`session.updated` のあとに音声）、拒否してソケットは開いたまま（送り直して録音が続く）、拒否と一緒に閉じる（張り直して、貯めた音声が全部届く）、やり直しも拒否（エラー）、応答なし（上限で先へ進む）、設定が通る前に停止（音声のあとに commit）の 8 場面
+- `pendingDraftMessage()` に 16 場面を通した（追加欄・誤りやすい書き方だけ・編集を開いただけ・区切りだけ変えた編集・並びを変えた編集・まとめて追加の未処理・エラーで残った行だけ、など）
+- `scripts/check-stt-keywords.mjs` を偽サーバーにつなぎ、拒否後に開いたまま・閉じられる・黙って切り詰め の 3 通りでまとめが正しく出ることを確かめた
 - 実装前の待ち時間の基準値（`latency.jsonl` のディクテーション・品質優先 21 回、Luna (low)・Priority ON）: total p50 1405ms / p90 2711ms、補正 1 回 p50 1219ms / p90 2492ms（63 回、打ち切り 0）
 
 **未確認・要計測**
 
-- keywords の語数・1 語の長さの上限（公式に記載なし）。音声を送らずに session.update だけを 10〜1000 語で送れば、拒否される語数は調べられる（API キーが要るので未実施）。上限が 100 語より小さければ `STT_KEYWORDS_MAX`（models.ts）を下げる
+- keywords の語数・1 語の長さの上限（公式に記載なし）。`OPENAI_API_KEY=sk-... npm run check:keywords` で調べられる（[`scripts/check-stt-keywords.mjs`](../scripts/check-stt-keywords.mjs)。音声を送らずに session.update だけを 10〜1000 語で送り、拒否・切り詰め・拒否後のソケットの状態を見る。API キーが要るので未実施）。上限が 100 語より小さければ `STT_KEYWORDS_MAX`（models.ts）を下げる
+- 実際の API で、拒否のあとソケットが開いたままか（送り直しと張り直しのどちらの道を通るか）。上のスクリプトの「<b>」のケースで分かる
+- keywords を送ったときに増える待ち（`startReadyMs - startWsOpenMs`、応答 1 往復ぶんの見込み）。録音してすぐ止める短い発話で、貼り付けが遅れないか
 - 日本語の音声で、英字の keywords がどれだけ効くか（誤りやすい書き方を登録せず、LLM 補正 OFF で比べる）
 - keywords を送っても `session error` にならないか、`session updated: keywords=N` の数が送った数と同じか（実機）
 - 強さごとの結果。「えーと、明日の、なんだろう、レビューは 2 時、いや 3 時からで」が、フィラー除去で「明日のレビューは 2 時、いや 3 時からで」、文を整えるで「明日のレビューは 3 時からです」になるか。文を整えるで、区間の末尾の言いさし（〜で）を「途中で切れている」と見て整えないことがないか
@@ -421,6 +427,7 @@ const REALTIME_URL = 'wss://api.openai.com/v1/realtime?intent=transcription'
   }
 }
 
+// keywords を送ったときは session.updated を受けてから音声を送る。拒否されたら keywords を外して 1 回だけやり直す
 // 送信: input_audio_buffer.append (base64 PCM16)
 // 区間: アプリ側の無音検出（vad.ts）で input_audio_buffer.commit（→ committed → 区間ごとに completed）
 // 停止: 最後の区切り以降に発話があるときだけ input_audio_buffer.commit（空なら input_audio_buffer_commit_empty）

@@ -314,11 +314,15 @@ async function startRecording(): Promise<void> {
   const session = adapter.connect(apiKey, config, dictionary, {
     onOpen: () => {
       // 録音状態への切り替えとマイク起動は接続を待たない（下の firstPcmHandler / sendToggle）。
-      // ここでは貯めていた音声が送られ始めるだけ
+      // ここでは貯めていた音声が送られ始めるだけ（keywords を送ったときは設定が通ってから。onReady）
       sessionTrace.setMeta({ startWsOpenMs: sinceStart() })
       // 最初の区間の補正が TLS 接続待ちにならないよう先に張っておく
       if (usesLlm) preconnectChat()
     },
+    // keywords を送ったときは設定の応答を待ってから音声を送る。その待ちが増えていないかを startWsOpenMs と比べて見る
+    onReady: () => sessionTrace.setMeta({ startReadyMs: sinceStart() }),
+    // 録音は続く（keywords を外してやり直す）。上限を超えた・不正な語があるかを計測ログで見つけられるようにする
+    onKeywordsRejected: () => sessionTrace.setMeta({ keywords: 0, keywordsRejected: true }),
     // コールバックはこのセッションの pipeline に固定する（閉じかけの接続から届く遅れイベントが
     // 次のセッションへ混ざらないように）
     onCommitSent: () => sessionPipeline.onCommitSent(),
@@ -335,7 +339,7 @@ async function startRecording(): Promise<void> {
   sttSession = session
 
   // マイクは接続と並行して起動する。音声が届き始めた時点で「録音中」にする（開始音もここで鳴る）。
-  // 接続が開くまでの音声は realtime.ts が貯めて、open 後にまとめて送る
+  // 接続が開くまで（keywords を送ったときは設定が通るまで）の音声は realtime.ts が貯めて、まとめて送る
   firstPcmHandler = () => {
     sessionTrace.setMeta({ startMicMs: sinceStart() })
     if (!recording) return

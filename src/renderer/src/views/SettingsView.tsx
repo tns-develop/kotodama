@@ -9,7 +9,12 @@ import { isValidAccelerator } from '../lib/accelerator'
 import { listAudioInputDevices, type AudioInputDevice } from '../lib/audio-devices'
 import { CategoryIcon, type CategoryIconName } from './settings/controls'
 import { CorrectionPanel } from './settings/CorrectionPanel'
-import { DictionaryPanel } from './settings/DictionaryPanel'
+import {
+  DictionaryPanel,
+  EMPTY_DICTIONARY_DRAFT,
+  pendingDraftMessage,
+  type DictionaryDraft
+} from './settings/DictionaryPanel'
 import { GeneralPanel } from './settings/GeneralPanel'
 import { HotkeyPanel } from './settings/HotkeyPanel'
 import { PermissionsPanel, permissionsNeedAttention } from './settings/PermissionsPanel'
@@ -57,6 +62,10 @@ export function SettingsView() {
   const messageTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [macPerms, setMacPerms] = useState<MacPermissionStatus | null>(null)
   const [audioDevices, setAudioDevices] = useState<AudioInputDevice[]>([])
+  /** 辞書の書きかけ（追加欄・編集中・まとめて追加）。カテゴリを切り替えても残す */
+  const [dictDraft, setDictDraft] = useState<DictionaryDraft>(EMPTY_DICTIONARY_DRAFT)
+  /** フッターに出ているのが辞書の書きかけのエラーか。書きかけを片付けたら消すため */
+  const draftErrorShown = useRef(false)
 
   const refreshAudioDevices = useCallback(async () => {
     setAudioDevices(await listAudioInputDevices())
@@ -71,6 +80,7 @@ export function SettingsView() {
   const setMessage = useCallback((text: string, tone: MessageTone, autoHideMs?: number): void => {
     if (messageTimer.current) clearTimeout(messageTimer.current)
     messageTimer.current = null
+    draftErrorShown.current = false
     setMessageState({ text, tone })
     if (autoHideMs) {
       messageTimer.current = setTimeout(() => {
@@ -85,6 +95,15 @@ export function SettingsView() {
       if (messageTimer.current) clearTimeout(messageTimer.current)
     }
   }, [])
+
+  const draftMessage = config ? pendingDraftMessage(dictDraft, config.dictionary) : null
+
+  // 書きかけを片付けたら（追加した・欄を空にした）、保存を止めたときのエラーを消す
+  useEffect(() => {
+    if (draftMessage || !draftErrorShown.current) return
+    draftErrorShown.current = false
+    setMessageState(null)
+  }, [draftMessage])
 
   // BrowserWindow の title は index.html の <title> で上書きされるため、こちらで付け直す
   useEffect(() => {
@@ -137,7 +156,9 @@ export function SettingsView() {
 
   if (!config || !savedConfig) return <div className="settings settings--loading">読み込み中…</div>
 
-  const isDirty = apiKeyInput.trim() !== '' || !isSameConfig(config, savedConfig)
+  // 辞書の書きかけも「未保存の変更」として知らせる（保存しても反映されないので、保存は止める）
+  const isDirty =
+    apiKeyInput.trim() !== '' || !isSameConfig(config, savedConfig) || draftMessage !== null
 
   /** ホットキーのエラー。別のカテゴリを見ていても直せるよう、ホットキーの画面へ切り替える */
   const showHotkeyError = (text: string): void => {
@@ -146,6 +167,13 @@ export function SettingsView() {
   }
 
   const onSave = async (): Promise<void> => {
+    // 欄に打っただけの語は一覧に入っていないので、黙って捨てずに知らせる
+    if (draftMessage) {
+      setCategory('dictionary')
+      setMessage(draftMessage, 'error')
+      draftErrorShown.current = true
+      return
+    }
     const hotkeyEmpty = !config.hotkey.trim()
     if (hotkeyEmpty && !config.doubleControl) {
       showHotkeyError('ホットキーまたはダブルタップのいずれかを有効にしてください')
@@ -205,6 +233,7 @@ export function SettingsView() {
   const categories = CATEGORIES.filter((c) => isMac || !c.macOnly)
   const attention: Partial<Record<Category, string>> = {
     general: keySaved ? undefined : 'API キーが未設定です',
+    dictionary: draftMessage ?? undefined,
     permissions: permissionsNeedAttention(macPerms) ? '確認が必要な権限があります' : undefined
   }
 
@@ -249,7 +278,9 @@ export function SettingsView() {
           <SpeechPanel config={config} update={update} audioDevices={audioDevices} />
         )}
         {category === 'correction' && <CorrectionPanel config={config} update={update} />}
-        {category === 'dictionary' && <DictionaryPanel config={config} update={update} />}
+        {category === 'dictionary' && (
+          <DictionaryPanel config={config} update={update} draft={dictDraft} setDraft={setDictDraft} />
+        )}
         {category === 'hotkey' && <HotkeyPanel config={config} update={update} />}
         {category === 'permissions' && (
           <PermissionsPanel

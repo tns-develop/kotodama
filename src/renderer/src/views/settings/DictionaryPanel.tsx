@@ -1,4 +1,4 @@
-import { useState, type KeyboardEvent } from 'react'
+import { useState, type Dispatch, type KeyboardEvent, type SetStateAction } from 'react'
 import {
   DICTIONARY_MAX_ENTRIES,
   MISSPELLINGS_MAX,
@@ -20,19 +20,71 @@ const SOURCE_LABELS: Record<DictionarySource, string | null> = {
   project: 'プロジェクト'
 }
 
+/**
+ * 追加欄・編集中の語・まとめて追加の欄の書きかけ。設定画面（SettingsView）が持つ。
+ * カテゴリを切り替えても消えないように、また「保存」のときに書きかけを知らせるため
+ */
+export interface DictionaryDraft {
+  term: string
+  misspellings: string
+  /** 編集中の語の位置。null なら追加 */
+  editingIndex: number | null
+  bulkText: string
+  /** 最後に「まとめて追加」したあと欄に残した行（通らなかった行）。欄がこれと同じなら書きかけではない */
+  bulkLeftover: string
+}
+
+export const EMPTY_DICTIONARY_DRAFT: DictionaryDraft = {
+  term: '',
+  misspellings: '',
+  editingIndex: null,
+  bulkText: '',
+  bulkLeftover: ''
+}
+
+function sameList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i])
+}
+
+/**
+ * 「保存」で捨てられてしまう書きかけがあれば、知らせる文を返す。
+ * 辞書は「追加」「更新」「まとめて追加」で一覧に入れてから「保存」で反映するので、欄に打っただけの語は保存されない
+ */
+export function pendingDraftMessage(
+  draft: DictionaryDraft,
+  entries: readonly DictionaryEntry[]
+): string | null {
+  if (draft.editingIndex !== null) {
+    const entry = entries[draft.editingIndex]
+    // 編集を開いただけで変えていなければ知らせない
+    const changed =
+      !entry ||
+      draft.term.trim() !== entry.term ||
+      !sameList(parseMisspellings(draft.misspellings), entry.misspellings)
+    if (changed) return '辞書の語を編集中です。「更新」か「やめる」を押してから保存してください'
+  } else if (draft.term.trim() || draft.misspellings.trim()) {
+    return '辞書の追加欄に入力が残っています。「追加」を押すか、欄を空にしてから保存してください'
+  }
+  if (draft.bulkText.trim() && draft.bulkText.trim() !== draft.bulkLeftover.trim()) {
+    return '辞書の「まとめて追加」の欄に、まだ追加していない行があります。「まとめて追加」を押すか、欄を空にしてから保存してください'
+  }
+  return null
+}
+
+interface DictionaryPanelProps extends ConfigPanelProps {
+  draft: DictionaryDraft
+  setDraft: Dispatch<SetStateAction<DictionaryDraft>>
+}
+
 /** 日本語の変換を確定する Enter では追加しない */
 function isSubmitKey(e: KeyboardEvent): boolean {
   return e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229
 }
 
-export function DictionaryPanel({ config, update }: ConfigPanelProps) {
+export function DictionaryPanel({ config, update, draft, setDraft }: DictionaryPanelProps) {
   const entries = config.dictionary
-  const [termInput, setTermInput] = useState('')
-  const [misspellingsInput, setMisspellingsInput] = useState('')
+  const { term: termInput, misspellings: misspellingsInput, editingIndex, bulkText } = draft
   const [formError, setFormError] = useState<string | null>(null)
-  /** 編集中の語の位置。null なら追加 */
-  const [editingIndex, setEditingIndex] = useState<number | null>(null)
-  const [bulkText, setBulkText] = useState('')
   const [bulkErrors, setBulkErrors] = useState<string[]>([])
   const [bulkResult, setBulkResult] = useState<string | null>(null)
 
@@ -41,10 +93,8 @@ export function DictionaryPanel({ config, update }: ConfigPanelProps) {
   const isFull = entries.length >= DICTIONARY_MAX_ENTRIES
 
   const resetForm = (): void => {
-    setTermInput('')
-    setMisspellingsInput('')
+    setDraft((d) => ({ ...d, term: '', misspellings: '', editingIndex: null }))
     setFormError(null)
-    setEditingIndex(null)
   }
 
   const submit = (): void => {
@@ -74,16 +124,21 @@ export function DictionaryPanel({ config, update }: ConfigPanelProps) {
 
   const startEdit = (index: number): void => {
     const entry = entries[index]
-    setEditingIndex(index)
-    setTermInput(entry.term)
-    setMisspellingsInput(entry.misspellings.join('、'))
+    setDraft((d) => ({
+      ...d,
+      editingIndex: index,
+      term: entry.term,
+      misspellings: entry.misspellings.join('、')
+    }))
     setFormError(null)
   }
 
   const remove = (index: number): void => {
     setEntries(entries.filter((_, i) => i !== index))
     if (editingIndex === index) resetForm()
-    else if (editingIndex !== null && index < editingIndex) setEditingIndex(editingIndex - 1)
+    else if (editingIndex !== null && index < editingIndex) {
+      setDraft((d) => ({ ...d, editingIndex: editingIndex - 1 }))
+    }
   }
 
   const onFormKeyDown = (e: KeyboardEvent): void => {
@@ -101,7 +156,8 @@ export function DictionaryPanel({ config, update }: ConfigPanelProps) {
     const { added, rejected } = parseBulk(bulkText, entries)
     if (added.length) setEntries([...entries, ...added])
     // 通らなかった行だけを欄に残す。行番号は残した欄の中での位置
-    setBulkText(rejected.map((r) => r.text).join('\n'))
+    const leftover = rejected.map((r) => r.text).join('\n')
+    setDraft((d) => ({ ...d, bulkText: leftover, bulkLeftover: leftover }))
     setBulkErrors(rejected.map((r, i) => `${i + 1} 行目: ${r.error}`))
     setBulkResult(
       added.length
@@ -134,7 +190,10 @@ export function DictionaryPanel({ config, update }: ConfigPanelProps) {
             value={termInput}
             maxLength={TERM_MAX_CHARS}
             placeholder="kube"
-            onChange={(e) => setTermInput(e.target.value)}
+            onChange={(e) => {
+              const value = e.target.value
+              setDraft((d) => ({ ...d, term: value }))
+            }}
             onKeyDown={onFormKeyDown}
           />
         </SettingRow>
@@ -146,7 +205,10 @@ export function DictionaryPanel({ config, update }: ConfigPanelProps) {
             type="text"
             value={misspellingsInput}
             placeholder="クベ、キューブ"
-            onChange={(e) => setMisspellingsInput(e.target.value)}
+            onChange={(e) => {
+              const value = e.target.value
+              setDraft((d) => ({ ...d, misspellings: value }))
+            }}
             onKeyDown={onFormKeyDown}
           />
         </SettingRow>
@@ -214,7 +276,10 @@ export function DictionaryPanel({ config, update }: ConfigPanelProps) {
               value={bulkText}
               rows={5}
               placeholder={'kube, クベ, キューブ\nSupabase\nKotodama, ことだま'}
-              onChange={(e) => setBulkText(e.target.value)}
+              onChange={(e) => {
+                const value = e.target.value
+                setDraft((d) => ({ ...d, bulkText: value }))
+              }}
             />
             {bulkErrors.length > 0 && (
               <ul className="form-error" role="alert">
