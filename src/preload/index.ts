@@ -26,6 +26,7 @@ const api: KotodamaApi = {
     listen<ToggleRecordingPayload>(IPC.recordingToggle, (payload) => cb(payload.active)),
   onState: (cb) => listen<RecordingStatePayload>(IPC.recordingState, (payload) => cb(payload)),
   onTranscript: (cb) => listen<string>(IPC.transcriptText, (text) => cb(text)),
+  onClips: (cb) => listen<number>(IPC.clipCount, (count) => cb(count)),
   sendPcm: (buf) => ipcRenderer.send(IPC.audioPcm, buf),
   sendAudioEnd: () => ipcRenderer.send(IPC.audioEnd),
   reportAudioError: (message) => ipcRenderer.send(IPC.audioError, message),

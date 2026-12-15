@@ -24,7 +24,9 @@ export const IPC = {
   recordingToggle: 'recording:toggle',
   recordingState: 'recording:state',
   /** オーバーレイ表示用の全文（区間をつないだもの）。受け取るたびに表示を置き換える */
-  transcriptText: 'transcript:text'
+  transcriptText: 'transcript:text',
+  /** 録音中にコピーして、文に添えるテキストの数（感動 A の試作） */
+  clipCount: 'recording:clips'
 } as const
 
 export type TranscriptionDelay = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
@@ -92,6 +94,11 @@ export interface AppConfig {
   microphoneDeviceId: string
   /** 録音開始時に選択テキストを検出し、音声指示で書き換えるか。既定 true */
   voiceEditEnabled: boolean
+  /**
+   * 録音中にコピーしたテキストを、話していた位置に番号つきで添えるか（感動 A の試作）。既定 false。
+   * 音声編集モードでは働かない
+   */
+  clipboardRefs: boolean
 }
 
 export function getDefaultConfig(platform: KotodamaPlatform): AppConfig {
@@ -111,7 +118,8 @@ export function getDefaultConfig(platform: KotodamaPlatform): AppConfig {
     doubleControl: true,
     soundEnabled: true,
     microphoneDeviceId: '',
-    voiceEditEnabled: true
+    voiceEditEnabled: true,
+    clipboardRefs: false
   }
 }
 
@@ -165,6 +173,8 @@ export interface KotodamaApi {
   onToggle(cb: (active: boolean) => void): Unsubscribe
   onState(cb: (payload: RecordingStatePayload) => void): Unsubscribe
   onTranscript(cb: (text: string) => void): Unsubscribe
+  /** 録音中にコピーして、文に添えるテキストの数 */
+  onClips(cb: (count: number) => void): Unsubscribe
   sendPcm(buf: ArrayBuffer): void
   sendAudioEnd(): void
   reportAudioError(message: string): void

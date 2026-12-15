@@ -22,6 +22,8 @@ export function OverlayView() {
   const [selectionPreview, setSelectionPreview] = useState('')
   const [partial, setPartial] = useState('')
   const [errorMessage, setErrorMessage] = useState('')
+  /** 録音中にコピーして文に添えるテキストの数 */
+  const [clipCount, setClipCount] = useState(0)
 
   useEffect(() => {
     const offState = window.api.onState((p) => {
@@ -30,23 +32,29 @@ export function OverlayView() {
       setSelectionPreview(p.selectionPreview ?? '')
       if (p.state === 'recording' || p.state === 'connecting') setPartial('')
       setErrorMessage(p.state === 'error' ? (p.message ?? '') : '')
+      // 新しい録音の始まりと終わりで消す（聞き取り中に戻ったときは、接続中にコピーした数を残す）
+      if (p.state === 'connecting' || p.state === 'idle') setClipCount(0)
     })
+    const offClips = window.api.onClips((count) => setClipCount(count))
     // main が区間をつないだ全文を送ってくるので、受け取るたびに置き換える
     const offTranscript = window.api.onTranscript((text) => setPartial(text))
     window.api.rendererReady()
     return () => {
       offState()
       offTranscript()
+      offClips()
     }
   }, [])
 
   const label = (mode === 'edit' && EDIT_STATE_LABELS[state]) || STATE_LABELS[state]
   const showSelection =
     mode === 'edit' && selectionPreview && state !== 'idle' && state !== 'error'
+  const showClips = clipCount > 0 && (state === 'recording' || state === 'finalizing')
 
   return (
     <div className="overlay">
       {showSelection && <div className="edit-chip">選択中: {selectionPreview}</div>}
+      {showClips && <div className="edit-chip">コピー {clipCount} 件を文に添えます</div>}
       <div className={`pill pill--${state}`}>
         <span className="dot" />
         <span className="label">{label}</span>

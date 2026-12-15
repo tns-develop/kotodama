@@ -21,6 +21,7 @@ import { TranscriptPipeline } from './transcript-pipeline'
 import { LatencyTrace } from './latency'
 import { preconnectChat } from './chat'
 import { captureSelectionIfAny } from './selection'
+import { ClipboardWatcher } from './clipboard-watch'
 import { applyVoiceEdit } from './voice-edit'
 import { setCtrlKeyMode } from './global-keys'
 import { ensureMicrophoneAccess, runMacPermissionOnboarding } from './permissions'
@@ -46,6 +47,8 @@ let audioEndTimer: ReturnType<typeof setTimeout> | null = null
 let sessionFinisher: (() => Promise<void>) | null = null
 /** このセッションで最初の PCM が届いたときの処理（マイクが動き出した＝話してよい合図） */
 let firstPcmHandler: (() => void) | null = null
+/** 録音中のコピーを見張る（設定「録音中のコピーを文に添える」が ON のディクテーションだけ） */
+let clipWatcher: ClipboardWatcher | null = null
 
 /** 24kHz / 16bit / mono の 1 秒あたりのバイト数 */
 const PCM_BYTES_PER_SEC = 48000
@@ -135,6 +138,11 @@ function clearFinalizeTimer(): void {
   }
 }
 
+function stopClipWatcher(): void {
+  clipWatcher?.stop()
+  clipWatcher = null
+}
+
 /** 長時間録音まわりのタイマーとダイアログをリセット */
 function clearLongRecordingTimers(): void {
   if (longRecordingTimer) {
@@ -192,6 +200,7 @@ export function handleLongRecordingResponse(action: LongRecordingAction): void {
 function teardownSession(finalState: RecordingState, message?: string): void {
   clearLongRecordingTimers()
   globalShortcut.unregister('Escape')
+  stopClipWatcher()
   clearFinalizeTimer()
   pendingAudioEnd = null
   sessionFinisher = null
@@ -338,6 +347,20 @@ async function startRecording(): Promise<void> {
   })
   sttSession = session
 
+  // 録音中にコピーしたテキストを、話していた区間に添える（感動 A の試作）。録音を始めた時点の中身は拾わない
+  if (!editOriginal && config.clipboardRefs) {
+    clipWatcher = new ClipboardWatcher((text) => {
+      const speaking = session.hasUncommittedSpeech
+      const count = sessionPipeline.addClip(text, speaking)
+      if (count === null) {
+        console.log(`[kotodama] clip ignored: ${text.length} chars (empty or over the limit)`)
+        return
+      }
+      console.log(`[kotodama] clip #${count}: ${text.length} chars, ${speaking ? 'while speaking' : 'in a pause'}`)
+      broadcast(IPC.clipCount, count)
+    })
+  }
+
   // マイクは接続と並行して起動する。音声が届き始めた時点で「録音中」にする（開始音もここで鳴る）。
   // 接続が開くまで（keywords を送ったときは設定が通るまで）の音声は realtime.ts が貯めて、まとめて送る
   firstPcmHandler = () => {
@@ -365,6 +388,9 @@ async function startRecording(): Promise<void> {
 async function stopRecording(): Promise<void> {
   if (!recording) return
   clearLongRecordingTimers()
+  // 停止の直前（見張りの間隔より短い間）にコピーしたものも拾ってから止める
+  clipWatcher?.check()
+  stopClipWatcher()
   // recording を先に false にして onClose の二重後始末を防ぐ
   recording = false
   trace?.markStop()
@@ -484,6 +510,8 @@ async function finishSession(
         correctionDeadline(config.correctionWait, sessionTrace, sessionPipeline)
       )
       if (sessionPipeline.isAborted) return
+      // 試作の使われ方を見るため（コピーを添えた数）
+      if (config.clipboardRefs) sessionTrace.setMeta({ clips: sessionPipeline.clipCount })
       if (!text) {
         teardownSession('idle')
         return

@@ -10,6 +10,7 @@ import { AppConfig } from '@shared/ipc'
 import type { DictionaryEntry } from '@shared/dictionary'
 import { applyRuleDictionary, correctSegment } from './post-process'
 import { LatencyTrace } from './latency'
+import { CLIPS_MAX, formatClipList, insertMarkers, normalizeClip, type ClipText } from './clip-refs'
 
 type CorrectionEnd = (outcome: 'ok' | 'cut' | 'failed', serviceTier?: string) => void
 
@@ -19,6 +20,8 @@ interface Segment {
   deltas: string
   /** 音声バッファとして commit 済みか。commit 済みの区間だけ確定を待つ */
   committed: boolean
+  /** 何番目の commit で確定した区間か（0 始まり）。録音中のコピーをどの区間に添えるかに使う */
+  ordinal: number | null
   /** 確定テキスト。null は未確定 */
   raw: string | null
   /** ルール辞書補正後のテキスト（LLM 補正が間に合わないときに使う） */
@@ -42,6 +45,11 @@ export interface PipelineOptions {
   trace: LatencyTrace
   /** オーバーレイに出す全文が変わったときに呼ばれる */
   onDisplayText: (text: string) => void
+}
+
+/** 録音中にコピーしたテキスト。ordinal は添える区間（何番目の commit か） */
+interface Clip extends ClipText {
+  ordinal: number
 }
 
 /** 日本語・中国語の文字と全角記号。境界がこれならスペースを入れずにつなぐ */
@@ -68,6 +76,11 @@ export class TranscriptPipeline {
   private readonly byId = new Map<string, Segment>()
   /** 送ったが committed / 空振りの応答がまだ来ていない commit の数 */
   private pendingCommits = 0
+  /** 送った commit の数 */
+  private commitsSent = 0
+  /** commit の応答（committed / 空振り）を受けた数。応答は送った順に来るので、i 番目の応答が i 番目の commit */
+  private commitResponses = 0
+  private readonly clips: Clip[] = []
   private waiters: Array<() => void> = []
   private aborted = false
 
@@ -81,23 +94,46 @@ export class TranscriptPipeline {
     return this.segments.length
   }
 
+  get clipCount(): number {
+    return this.clips.length
+  }
+
   /** commit を送った。応答（committed か空振り）が来るまで確定待ちに含める */
   onCommitSent(): void {
     if (this.aborted) return
     this.pendingCommits++
+    this.commitsSent++
   }
 
   onCommitted(itemId: string): void {
     if (this.aborted) return
-    this.ensure(itemId).committed = true
+    const seg = this.ensure(itemId)
+    seg.committed = true
+    if (seg.ordinal === null) seg.ordinal = this.commitResponses
+    this.commitResponses++
     this.pendingCommits = Math.max(0, this.pendingCommits - 1)
     this.notify()
   }
 
   onCommitEmpty(): void {
     if (this.aborted) return
+    this.commitResponses++
     this.pendingCommits = Math.max(0, this.pendingCommits - 1)
     this.notify()
+  }
+
+  /**
+   * 録音中にコピーしたテキストを添える。話している最中（最後の commit 以降に発話がある）なら今の区間に、
+   * 区切りの無音中なら直前の区間に添える（「このエラー」と言ってからコピーする、を直前の区間に結びつける）。
+   * 添えたら通し番号、空・上限超えなら null
+   */
+  addClip(raw: string, speaking: boolean): number | null {
+    if (this.aborted || this.clips.length >= CLIPS_MAX) return null
+    const clip = normalizeClip(raw)
+    if (!clip) return null
+    const ordinal = speaking ? this.commitsSent : Math.max(0, this.commitsSent - 1)
+    this.clips.push({ ...clip, ordinal })
+    return this.clips.length
   }
 
   onDelta(itemId: string, delta: string): void {
@@ -177,9 +213,41 @@ export class TranscriptPipeline {
     }
     if (anyCorrection) this.opts.trace.mark('llmDone')
 
-    return joinSegments(
-      this.segments.filter((s) => s.raw !== null).map((s) => s.corrected ?? s.ruled)
+    const done = this.segments.filter((s) => s.raw !== null)
+    const { bySegment, unplaced } = this.clipNumbers(done)
+    let text = joinSegments(
+      done.map((s) => insertMarkers(s.corrected ?? s.ruled, bySegment.get(s) ?? []))
     )
+    // 何も話していなければ、コピーだけを貼ることはしない
+    if (!text || !this.clips.length) return text
+    if (unplaced.length) text = insertMarkers(text, unplaced)
+    return `${text}\n\n${formatClipList(this.clips)}`
+  }
+
+  /**
+   * コピーの番号を、添える区間ごとにまとめる。添える区間が空振り・文字起こし失敗で文がなければ、
+   * その前の文のある区間に、前になければ最初の区間に添える。文のある区間が 1 つもなければ unplaced
+   */
+  private clipNumbers(done: Segment[]): { bySegment: Map<Segment, number[]>; unplaced: number[] } {
+    const bySegment = new Map<Segment, number[]>()
+    const unplaced: number[] = []
+    const candidates = done
+      .filter((s) => s.ordinal !== null && (s.corrected ?? s.ruled).trim())
+      .sort((a, b) => (a.ordinal as number) - (b.ordinal as number))
+    this.clips.forEach((clip, i) => {
+      let target: Segment | null = null
+      for (const seg of candidates) {
+        if ((seg.ordinal as number) > clip.ordinal) break
+        target = seg
+      }
+      target ??= candidates[0] ?? null
+      if (!target) {
+        unplaced.push(i + 1)
+        return
+      }
+      bySegment.set(target, [...(bySegment.get(target) ?? []), i + 1])
+    })
+    return { bySegment, unplaced }
   }
 
   /** セッション終了・キャンセル時。実行中の補正を中断し、以降のイベントを無視する */
@@ -197,6 +265,7 @@ export class TranscriptPipeline {
         itemId,
         deltas: '',
         committed: false,
+        ordinal: null,
         raw: null,
         ruled: '',
         corrected: null,

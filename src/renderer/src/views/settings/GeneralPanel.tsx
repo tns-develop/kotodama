@@ -34,6 +34,18 @@ export function GeneralPanel({
         </SettingRow>
       </SettingGroup>
 
+      <SettingGroup
+        title="録音中のコピー（試作）"
+        note="停止する前に、元の入力欄に戻ってください。貼り付けは停止したときに前面にあるアプリに入ります。"
+      >
+        <SwitchRow
+          label="録音中にコピーしたテキストを、文に番号つきで添える"
+          description="「このエラーなんだけど」と話しながらエラー文をコピーすると、話していた区切りの末尾に [1] が入り、コピーした中身を文の末尾に並べます。テキストだけに対応し、1 回の録音で 9 件、1 件 4,000 文字までです。パスワード管理アプリが「記録しない」印を付けたコピーは添えません。"
+          checked={config.clipboardRefs}
+          onChange={(v) => update('clipboardRefs', v)}
+        />
+      </SettingGroup>
+
       <SettingGroup title="効果音">
         <SwitchRow
           label="録音の開始・終了時に効果音を鳴らす"

@@ -204,7 +204,8 @@ export function SettingsView() {
         doubleControl: config.doubleControl,
         soundEnabled: config.soundEnabled,
         microphoneDeviceId: config.microphoneDeviceId,
-        voiceEditEnabled: config.voiceEditEnabled
+        voiceEditEnabled: config.voiceEditEnabled,
+        clipboardRefs: config.clipboardRefs
       })
       setConfig(result.config)
       setSavedConfig(result.config)
