@@ -9,6 +9,7 @@ import {
   SetConfigResult,
   ToggleRecordingPayload
 } from '@shared/ipc'
+import type { LearningSummary } from '@shared/learning'
 
 /**
  * IPC リスナーを登録し、解除関数を返す。StrictMode の二重マウントや再レンダーで
@@ -45,7 +46,11 @@ const api: KotodamaApi = {
   relaunchApp: () => ipcRenderer.invoke(IPC.permissionsRelaunch) as Promise<void>,
   resetMacPermissions: () => ipcRenderer.invoke(IPC.permissionsReset) as Promise<void>,
   respondLongRecording: (action: LongRecordingAction) =>
-    ipcRenderer.send(IPC.longRecordingResponse, action)
+    ipcRenderer.send(IPC.longRecordingResponse, action),
+  getLearning: () => ipcRenderer.invoke(IPC.learningSummary) as Promise<LearningSummary>,
+  dismissLearned: (from, to) =>
+    ipcRenderer.invoke(IPC.learningDismiss, from, to) as Promise<LearningSummary>,
+  clearLearning: () => ipcRenderer.invoke(IPC.learningClear) as Promise<LearningSummary>
 }
 
 contextBridge.exposeInMainWorld('api', api)

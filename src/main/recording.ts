@@ -22,6 +22,7 @@ import { LatencyTrace } from './latency'
 import { preconnectChat } from './chat'
 import { captureSelectionIfAny } from './selection'
 import { ClipboardWatcher } from './clipboard-watch'
+import { learnFromSession } from './term-learning'
 import { applyVoiceEdit } from './voice-edit'
 import { setCtrlKeyMode } from './global-keys'
 import { ensureMicrophoneAccess, runMacPermissionOnboarding } from './permissions'
@@ -520,6 +521,11 @@ async function finishSession(
     await injectText(text)
     sessionTrace.mark('paste')
     sessionTrace.setMeta({ chars: text.length })
+    // 使うほど言葉を覚える（感動 E）。LLM 補正の直し方を記録する。貼り付けの後なので待ち時間には入らない
+    if (!editOriginal && config.llmCorrection && config.termLearning) {
+      const found = learnFromSession(sessionPipeline.correctionSamples(), dictionary)
+      sessionTrace.setMeta({ learnedFixes: found })
+    }
     sessionTrace.report()
   } catch (err) {
     teardownSession('error', err instanceof Error ? err.message : '貼り付けに失敗しました')

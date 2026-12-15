@@ -9,6 +9,7 @@ import {
   handleLongRecordingResponse
 } from './recording'
 import { applyDoubleControl, getActiveHotkey, registerHotkey } from './hotkeys'
+import { clearLearning, dismissLearned, forgetLearnedCovered, learningSummary } from './term-learning'
 import { closeSettingsWindow, openSettingsWindow } from './windows'
 import {
   ensureMicrophoneAccess,
@@ -62,12 +63,24 @@ export function registerIpcHandlers(): void {
 
     applyDoubleControl(merged.doubleControl)
     reportHookState()
+    // 候補を辞書に入れて保存したら、その直し方はもう数えない（辞書を消しても、また直されたら候補に戻る）
+    forgetLearnedCovered(merged.dictionary)
     if (!previous.doubleControl && merged.doubleControl) {
       void runMacPermissionOnboarding()
     }
 
     return { config: merged, hotkeyOk }
   })
+
+  // --- 使うほど言葉を覚える（感動 E）。候補は保存済みの辞書で絞る（画面の書きかけの辞書では、画面側でもう一度絞る） ---
+
+  ipcMain.handle(IPC.learningSummary, () => learningSummary(loadConfig().dictionary))
+  ipcMain.handle(IPC.learningDismiss, (_e, from: unknown, to: unknown) => {
+    const dictionary = loadConfig().dictionary
+    if (typeof from !== 'string' || typeof to !== 'string') return learningSummary(dictionary)
+    return dismissLearned(from, to, dictionary)
+  })
+  ipcMain.handle(IPC.learningClear, () => clearLearning())
 
   // --- OpenAI API キー（OS キーチェーン等に保存） ---
 

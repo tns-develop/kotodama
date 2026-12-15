@@ -1,4 +1,5 @@
 import type { DictionaryEntry } from './dictionary'
+import type { LearningSummary } from './learning'
 import { DEFAULT_CORRECTION_MODEL, DEFAULT_STT_MODEL, MODEL_CATALOG_REV } from './models'
 
 export const IPC = {
@@ -20,6 +21,12 @@ export const IPC = {
   permissionsRelaunch: 'permissions:relaunch',
   permissionsReset: 'permissions:reset',
   longRecordingResponse: 'longRecording:response',
+  /** 覚えた言葉の候補を取る（感動 E） */
+  learningSummary: 'learning:summary',
+  /** 候補から外す。すぐに記録へ反映する */
+  learningDismiss: 'learning:dismiss',
+  /** 覚えた直し方の記録をすべて消す */
+  learningClear: 'learning:clear',
   // main -> renderer
   recordingToggle: 'recording:toggle',
   recordingState: 'recording:state',
@@ -84,6 +91,11 @@ export interface AppConfig {
    * 「すべて初期値に戻す」の対象外（API キーと同じく利用者のデータとして扱う）
    */
   dictionary: DictionaryEntry[]
+  /**
+   * LLM 補正の直し方（クベ → kube）と回数を記録し、辞書に入れる候補にするか（感動 E）。既定 true。
+   * 記録は userData/learned-terms.json。辞書には設定画面で承認したものだけが入る
+   */
+  termLearning: boolean
   /** 既存 STT を新既定へ寄せ済みか。設定UIには出さない */
   modelCatalogRev: number
   /** 修飾キーで録音開始/終了するか（Windows=Alt+Ctrl 1回、他=Control ダブルタップ開始・1回終了 / uiohook） */
@@ -114,6 +126,7 @@ export function getDefaultConfig(platform: KotodamaPlatform): AppConfig {
     llmPriority: false,
     correctionCustomPrompt: '',
     dictionary: [],
+    termLearning: true,
     modelCatalogRev: MODEL_CATALOG_REV,
     doubleControl: true,
     soundEnabled: true,
@@ -192,4 +205,8 @@ export interface KotodamaApi {
   relaunchApp(): Promise<void>
   resetMacPermissions(): Promise<void>
   respondLongRecording(action: LongRecordingAction): void
+  /** 覚えた言葉の候補（保存済みの辞書がすでに扱う語は除く） */
+  getLearning(): Promise<LearningSummary>
+  dismissLearned(from: string, to: string): Promise<LearningSummary>
+  clearLearning(): Promise<LearningSummary>
 }

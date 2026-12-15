@@ -9,8 +9,15 @@ import {
   type DictionaryEntry,
   type DictionarySource
 } from '@shared/dictionary'
+import {
+  LEARN_MIN_FIXES,
+  addLearnedCandidate,
+  isCoveredByDictionary,
+  type LearnedCandidate,
+  type LearningSummary
+} from '@shared/learning'
 import { STT_MODELS, sttSupportsKeywords } from '@shared/models'
-import { Badge, SettingGroup, SettingRow } from './controls'
+import { Badge, SettingGroup, SettingRow, SwitchRow } from './controls'
 import type { ConfigPanelProps } from './types'
 
 /** 手動以外の入口から入った語に付ける札 */
@@ -74,6 +81,18 @@ export function pendingDraftMessage(
 interface DictionaryPanelProps extends ConfigPanelProps {
   draft: DictionaryDraft
   setDraft: Dispatch<SetStateAction<DictionaryDraft>>
+  /** 覚えた言葉の候補（感動 E）。読み込み前は null */
+  learning: LearningSummary | null
+  /** 候補から外す。辞書と違い、すぐに記録へ反映する */
+  onDismissLearned: (candidate: LearnedCandidate) => void
+  onClearLearning: () => void
+}
+
+/** 候補の説明。直した回数と、そのままだった回数（文脈で書き分けている語の目安） */
+function candidateDescription(candidate: LearnedCandidate): string {
+  const fixed = `AI 補正が ${candidate.fixes} 回この直し方をしました`
+  if (!candidate.kept) return `${fixed}。`
+  return `${fixed}。${candidate.kept} 回はそのままにしています（文脈で書き分けている語かもしれません。辞書に入れると必ず置き換わります）。`
 }
 
 /** 日本語の変換を確定する Enter では追加しない */
@@ -81,7 +100,15 @@ function isSubmitKey(e: KeyboardEvent): boolean {
   return e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229
 }
 
-export function DictionaryPanel({ config, update, draft, setDraft }: DictionaryPanelProps) {
+export function DictionaryPanel({
+  config,
+  update,
+  draft,
+  setDraft,
+  learning,
+  onDismissLearned,
+  onClearLearning
+}: DictionaryPanelProps) {
   const entries = config.dictionary
   const { term: termInput, misspellings: misspellingsInput, editingIndex, bulkText } = draft
   const [formError, setFormError] = useState<string | null>(null)
@@ -168,6 +195,14 @@ export function DictionaryPanel({ config, update, draft, setDraft }: DictionaryP
     )
   }
 
+  // 画面で辞書に入れた（まだ保存していない）候補も、ここで一覧から外す
+  const candidates = (learning?.candidates ?? []).filter((c) => !isCoveredByDictionary(c, entries))
+
+  const addCandidate = (candidate: LearnedCandidate): void => {
+    const result = addLearnedCandidate(entries, candidate)
+    if (result.ok) setEntries(result.entries)
+  }
+
   const sttModelLabel = STT_MODELS.find((m) => m.id === config.model)?.label ?? config.model
   const keywordsNote = sttSupportsKeywords(config.model)
     ? null
@@ -179,6 +214,53 @@ export function DictionaryPanel({ config, update, draft, setDraft }: DictionaryP
         製品名・ライブラリ名・社内用語など、正しく書きたい語を登録します。登録した語は、文字起こしのヒント、誤りやすい書き方の置き換え、AI
         補正・音声編集の用語集の 3 か所で使います。変更は「保存」を押すと反映されます。
       </p>
+
+      {candidates.length > 0 && (
+        <SettingGroup
+          title={`覚えた言葉の候補（${candidates.length}）`}
+          note={`AI 補正が同じ直し方を ${LEARN_MIN_FIXES} 回以上した語です。辞書に入れると、次からは AI 補正を待たずに置き換わり、文字起こしのヒントにもなります。「辞書に入れる」は「保存」で反映されます。「外す」はすぐに反映され、その直し方はもう候補に出しません。`}
+        >
+          {candidates.map((candidate) => {
+            const result = addLearnedCandidate(entries, candidate)
+            const reason = editing
+              ? '語の編集を終えてから入れてください。'
+              : result.ok
+                ? result.merged
+                  ? `「${candidate.to}」の誤りやすい書き方に足します。`
+                  : null
+                : `入れられません: ${result.error}`
+            return (
+              <SettingRow
+                key={`${candidate.from}→${candidate.to}`}
+                as="div"
+                label={
+                  <>
+                    <span className="dict-term">{candidate.to}</span>
+                    <span className="dict-misspellings">← {candidate.from}</span>
+                  </>
+                }
+                description={`${candidateDescription(candidate)}${reason ?? ''}`}
+              >
+                <button
+                  type="button"
+                  className="btn btn--small"
+                  disabled={editing || !result.ok}
+                  onClick={() => addCandidate(candidate)}
+                >
+                  辞書に入れる
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--small"
+                  onClick={() => onDismissLearned(candidate)}
+                >
+                  外す
+                </button>
+              </SettingRow>
+            )
+          })}
+        </SettingGroup>
+      )}
 
       <SettingGroup title={editing ? '語を編集' : '語を追加'} note={keywordsNote ?? undefined}>
         <SettingRow
@@ -299,6 +381,35 @@ export function DictionaryPanel({ config, update, draft, setDraft }: DictionaryP
           </div>
         </details>
       </section>
+
+      <SettingGroup
+        title="使うほど言葉を覚える"
+        note={
+          config.llmCorrection
+            ? undefined
+            : 'AI 補正が OFF のあいだは覚えません（「AI補正」の「文脈補正」）。'
+        }
+      >
+        <SwitchRow
+          label="AI 補正の直し方を覚えて、辞書の候補にする"
+          description={`AI 補正の前と後の違いから、短い語の直し方（例: クベ → kube）と回数だけを記録します。文そのものは残しません。同じ直し方が ${LEARN_MIN_FIXES} 回たまると、この画面の上に候補として出ます。辞書には「辞書に入れる」を押したものだけが入ります。`}
+          checked={config.termLearning}
+          onChange={(v) => update('termLearning', v)}
+        />
+        <div className="setting-row setting-row--actions">
+          <span className="setting-desc learn-tracked">
+            記録している直し方: {learning?.tracked ?? 0} 件
+          </span>
+          <button
+            type="button"
+            className="btn"
+            disabled={!learning?.tracked}
+            onClick={onClearLearning}
+          >
+            記録を消す
+          </button>
+        </div>
+      </SettingGroup>
     </>
   )
 }

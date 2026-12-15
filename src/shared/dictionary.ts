@@ -42,6 +42,27 @@ export function hasForbiddenChars(text: string): boolean {
   return FORBIDDEN_CHARS.test(text)
 }
 
+/** 英字・数字・_。誤りやすい書き方の端がこれなら、前後が同じ種類の文字のときは当たらない */
+const ASCII_WORD_CHAR = /[A-Za-z0-9_]/
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * 誤りやすい書き方 1 つを探す正規表現（文字列）。大文字小文字を区別しない i フラグと一緒に使う。
+ * 英数字・_ の語の途中では当たらない（cube が cubes の中で当たらない）。
+ * 置換（post-process.ts）と、学習で「そのままだった回数」を数えるところ（term-learning.ts）で同じ当たり方にする
+ */
+export function misspellingPattern(misspelling: string): string {
+  let pattern = escapeRegExp(misspelling)
+  if (ASCII_WORD_CHAR.test(misspelling[0])) pattern = `(?<![A-Za-z0-9_])${pattern}`
+  if (ASCII_WORD_CHAR.test(misspelling[misspelling.length - 1])) {
+    pattern = `${pattern}(?![A-Za-z0-9_])`
+  }
+  return pattern
+}
+
 /** 重複の判定用。英字は大文字小文字を区別しない（置換も区別しないため） */
 function sameText(a: string, b: string): boolean {
   return a.toLowerCase() === b.toLowerCase()

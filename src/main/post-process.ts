@@ -1,5 +1,5 @@
 import { AppConfig, CorrectionLevel } from '@shared/ipc'
-import type { DictionaryEntry } from '@shared/dictionary'
+import { misspellingPattern, type DictionaryEntry } from '@shared/dictionary'
 import { ChatCompletionResult, requestChatCompletion } from './chat'
 
 /**
@@ -24,15 +24,8 @@ const RULE_DICTIONARY: ReadonlyArray<readonly [RegExp, string]> = [
 
 type Replacer = (text: string) => string
 
-/** 英字・数字・_。誤りやすい書き方の端がこれなら、前後が同じ種類の文字のときは置き換えない */
-const ASCII_WORD_CHAR = /[A-Za-z0-9_]/
-
 /** 用語辞書の置換は辞書（セッションごとの配列）ごとに 1 回だけ組み立てて使い回す */
 const replacerCache = new WeakMap<readonly DictionaryEntry[], Replacer>()
-
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
 
 /**
  * 用語辞書の「誤りやすい書き方 → 表記」をまとめて 1 回で置き換える関数を作る。
@@ -51,12 +44,7 @@ function buildReplacer(dictionary: readonly DictionaryEntry[]): Replacer {
   if (!termByMisspelling.size) return (text) => text
   const alternatives = [...termByMisspelling.keys()]
     .sort((a, b) => b.length - a.length)
-    .map((m) => {
-      let pattern = escapeRegExp(m)
-      if (ASCII_WORD_CHAR.test(m[0])) pattern = `(?<![A-Za-z0-9_])${pattern}`
-      if (ASCII_WORD_CHAR.test(m[m.length - 1])) pattern = `${pattern}(?![A-Za-z0-9_])`
-      return pattern
-    })
+    .map(misspellingPattern)
   const pattern = new RegExp(alternatives.join('|'), 'giu')
   return (text) => text.replace(pattern, (found) => termByMisspelling.get(found.toLowerCase()) ?? found)
 }

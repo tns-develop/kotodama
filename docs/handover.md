@@ -70,6 +70,8 @@ src/
 │   ├── selection.ts      # 選択テキスト検出（音声編集モード判定）
 │   ├── voice-edit.ts     # 選択テキストの書き換え (gpt-5.4-nano)
 │   ├── chat.ts           # Chat Completions 共通呼び出し (post-process / voice-edit)
+│   ├── term-learning.ts  # 使うほど言葉を覚える（補正の前後の差から直し方を記録し、辞書の候補にする）
+│   ├── clipboard-watch.ts / clip-refs.ts  # 録音中のコピーを文に添える（感動 A の試作）
 │   ├── store.ts          # safeStorage (APIキー), config.json
 │   └── permissions.ts    # マイク / アクセシビリティ案内
 ├── preload/index.ts      # contextBridge → window.api
@@ -84,7 +86,8 @@ src/
 └── shared/
     ├── ipc.ts            # IPC チャンネル名・型・DEFAULT_CONFIG
     ├── models.ts         # STT・補正モデルの一覧、モデルごとの項目の違い（language / keywords）
-    └── dictionary.ts     # 用語辞書の型・上限・検査
+    ├── dictionary.ts     # 用語辞書の型・上限・検査
+    └── learning.ts       # 覚えた言葉の候補の型と、候補を辞書に入れる処理
 ```
 
 ---
@@ -338,7 +341,7 @@ npm run dev
 
 | 項目 | 実装内容 |
 | --- | --- |
-| **辞書のデータ** | `AppConfig.dictionary: DictionaryEntry[]`（既定 `[]`）。1 件は `{ term, misspellings, source }`（書きたい表記 / 誤りやすい書き方 / 語の入口）。型・上限・検査は [`shared/dictionary.ts`](../src/shared/dictionary.ts)。`source` は `manual`（手動）/ `learned`（学習して承認した語、感動 E）/ `project`（プロジェクトから集めた語、感動 D）で、今は `manual` だけ。`project` の語は config に保存せず、録音開始時に足す想定 |
+| **辞書のデータ** | `AppConfig.dictionary: DictionaryEntry[]`（既定 `[]`）。1 件は `{ term, misspellings, source }`（書きたい表記 / 誤りやすい書き方 / 語の入口）。型・上限・検査は [`shared/dictionary.ts`](../src/shared/dictionary.ts)。`source` は `manual`（手動）/ `learned`（学習して承認した語、感動 E）/ `project`（プロジェクトから集めた語、感動 D）。`learned` は 2026-12-15 から使う（下の「使うほど言葉を覚える」）。`project` はまだ使っていない。`project` の語は config に保存せず、録音開始時に足す想定 |
 | **辞書をまとめる場所** | [`recording.ts`](../src/main/recording.ts) の `startRecording()` の 1 か所。ここで決めた配列を STT・置換・補正・音声編集に渡す。感動 D・E の語はここで足す |
 | **上限と検査** | 100 件、1 語 40 文字、誤りやすい書き方は 1 件 5 個まで・それぞれ 2 文字以上（1 文字の置換は文を壊す）。`<` `>` 改行は受け付けない（keywords にあると API がセッションの設定ごと拒否する）。表記と誤りやすい書き方の重複は、英字の大文字小文字を区別せずに弾く。登録時（設定画面の `entryError()`）と `loadConfig()`（`sanitizeDictionary()`。手で編集した config.json の不正な語を落とす）で同じ検査を使う |
 | **文字起こしのヒント** | `sttKeywordFields()`（[`models.ts`](../src/shared/models.ts)、`sttLanguageFields()` と同じ形）が `session.update` の `audio.input.transcription.keywords` に表記を入れる。対応モデルは許可リストで持ち、今は `gpt-live-transcribe` だけ。`gpt-realtime-whisper` には送らない（公式に対応の記載がない）。送る直前にも `<` `>` 改行を除く。ログは接続時に `connecting: ... keywords=N`、`session.updated` を受けたら応答に載っている数を `session updated: keywords=N` |
@@ -395,6 +398,37 @@ npm run dev
 - 停止したときに前面にあるアプリに貼る（試作では開始時のアプリに戻さない）。元の入力欄に戻ってから止める必要がある
 - 実際のパスワード管理アプリ（1Password など）が印を付けるか。Windows の印
 - Claude Code（VS Code 拡張・端末）や Slack に、複数行とコードブロックを貼ったときの見え方
+
+### 使うほど言葉を覚える（感動 E の最小の実装。2026-12-15 実装済み・実機確認待ち）
+
+[usability-roadmap](./usability-roadmap/README.md) の感動 E（[04-delight-ideas.md](./usability-roadmap/04-delight-ideas.md) の「最小の試作」）。AI 補正の前後の差から直し方を記録し、同じ直し方が 3 回たまったら設定画面の「辞書」に候補として出す。辞書には利用者が承認したものだけが入る。音声編集での直し（「クベじゃなくて kube」）から覚えるのは後回し。
+
+| 項目 | 実装内容 |
+| --- | --- |
+| **設定** | `AppConfig.termLearning`（既定 `true`）。設定の「辞書」→「使うほど言葉を覚える」。AI 補正が OFF のとき・音声編集では覚えない。辞書には勝手に入れないので既定 ON にした |
+| **材料** | `TranscriptPipeline.correctionSamples()`（[`transcript-pipeline.ts`](../src/main/transcript-pipeline.ts)）。補正が間に合った区間の、補正にかけた文（ルール辞書の置換後）と補正後の文。置換後の文と比べるので、辞書に入った語は AI 補正が直さなくなり、自然に数えなくなる。`finishSession()` が貼り付けの後に `learnFromSession()` を呼ぶ（待ち時間に入らない。失敗しても録音には響かせない） |
+| **差の取り方** | 新規 [`term-learning.ts`](../src/main/term-learning.ts)。区間ごとに文字単位の差（最長共通部分列。文字数の積が 25 万を超える長い区間は飛ばす）を取り、続けて変わった部分を 1 つの直し方にする。差の端が英字・カタカナで隣の変わらない文字も同じ種類なら、語の続きとして取り込む（「タイプScript → TypeScript」「kubeコントロール → kubectl」。英字の語の中の `.` `-` も含めるが、外側の端には付けない）。漢字・ひらがなは語の切れ目が分からないので取り込まない |
+| **覚えない直し方** | 元の表記が 2 文字未満か 16 文字以上、直した後が 41 文字以上、削除だけ（フィラーを消した、など）、直した後にひらがなを含む（言い回しの直し: だけど → ですが）、句読点・括弧・引用符を含む、数字だけへの直し（十五 → 15）、`<` `>` 改行を含む |
+| **回数** | 直し方ごとに「直した回数」と「そのままだった回数」（元の表記が出てきたのに AI 補正が直さなかった回数。辞書の置換と同じ当たり方で数える）を記録する。元の表記の英字の大文字小文字は区別せずにまとめる。候補になるのは、直した回数が 3 回以上（`LEARN_MIN_FIXES`）で、そのままだった回数が直した回数より少なく、保存済みの辞書がまだ扱っていない（どの語の誤りやすい書き方にも入っていない）もの。直した回数の多い順に 30 件まで |
+| **記録** | `userData/learned-terms.json`（`{ version: 1, pairs: [{ from, to, fixes, kept, lastFixed, dismissed }] }`）。文そのものは残さない。録音のたびに書くので config.json とは分けた。一時ファイルに書いてから置き換える。300 件を超えたら、直した回数が少なく古いものから消す。読み込み時に形の崩れた記録は落とす |
+| **設定画面** | 「辞書」の先頭に「覚えた言葉の候補（N）」（[`DictionaryPanel.tsx`](../src/renderer/src/views/settings/DictionaryPanel.tsx)）。1 件は「kube ← クベ」と、直した回数・そのままだった回数。「辞書に入れる」は `addLearnedCandidate()`（[`shared/learning.ts`](../src/shared/learning.ts)）で、同じ表記の語があればその誤りやすい書き方に足し（入口は変えない）、なければ `source: 'learned'` の語として足す（一覧に「学習」の札）。検査は手で登録するときと同じで、通らない候補は理由を出してボタンを無効にする。語の編集中も無効。ほかの辞書の変更と同じく「保存」で反映する。「外す」はすぐに記録へ反映し、その直し方はもう候補に出さない。保存すると main が辞書の扱う直し方の記録を消す（`forgetLearnedCovered()`。辞書から消したあと、また直されたら候補に戻る）。サイドバーの「辞書」に候補の数を出す。末尾に ON/OFF、記録している直し方の数、「記録を消す」（確認ダイアログあり） |
+| **計測・ログ** | `latency.jsonl` に `learnedFixes`（その録音で見つけた直し方の数。覚える設定のときだけ）。ログは `learning: N fix(es) recorded, M candidate(s)`。話した語はログに出さない |
+| **共有にしたもの** | 誤りやすい書き方の当たり方（英数字の語の途中では当たらない）を `misspellingPattern()`（[`shared/dictionary.ts`](../src/shared/dictionary.ts)）に移し、置換と「そのままだった回数」で同じものを使う |
+
+**確かめたこと**
+
+- `npm run typecheck` と `npm run build` が通る
+- esbuild で書き出した関数に例を通し、差の切り出し 29 例がすべて期待どおり（クベ → kube、タイプScript → TypeScript、kubeコントロール → kubectl、ネクストjs → Next.js、スーパーベースクライアント → Supabase だけ、github → GitHub、エーピーアイ → API、ことだま → Kotodama、ＡＰＩ → API。フィラーの削除・聞く → 聴く・だけど → ですが・十五 → 15・リポジトリー → リポジトリ・句点の追加・「文を整える」の例文・長すぎる区間は覚えない）
+- 記録・候補・保存の 37 項目がすべて期待どおり（3 回で候補、そのままだった回数で「以降 → 移行」が候補から外れる、`cubes` の中は数えない、大文字小文字をまとめる、外す、辞書が扱う語の後始末、300 件の上限、読み込みの検査、辞書への入れ方（新しい語・既存の語に足す・5 個の上限・100 件の上限・衝突）、置換の当たり方が変わっていないこと、ファイルに文を残さないこと、記録を消す）
+- 補正が失敗・打ち切りの区間は材料にしない、材料の入力はルール辞書の置換後の文であることを、パイプラインに区間を流して確かめた
+- 設定画面を偽の API で Electron の中に描き、画面写しで見た。候補 3 件・サイドバーの数・ON/OFF が出る。「辞書に入れる」で既存の kube に「← クベ」が付き、「外す」で記録へ送られ、数が 3 → 1 になり、「保存」で辞書に入る
+
+**未確認**
+
+- 実際の AI 補正の直し方で、使える候補が集まるか（3 回で候補にするのが早すぎないか・遅すぎないか、言い回しの直しが混ざらないか）。とくに「文を整える」で使うとき
+- 差の切り出しで拾えない直し方（漢字の語の一部だけが変わる、英字とカタカナが入り組む）がどれくらいあるか
+- 「そのままだった回数」で、文脈で書き分ける語（以降 / 移行、回収 / 改修）を見分けられるか
+- 実機で learned-terms.json が書けるか（配布ビルドの userData）
 
 ### UX
 

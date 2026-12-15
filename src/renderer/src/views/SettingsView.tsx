@@ -5,6 +5,7 @@ import {
   type MacPermissionKind,
   type MacPermissionStatus
 } from '@shared/ipc'
+import { isCoveredByDictionary, type LearnedCandidate, type LearningSummary } from '@shared/learning'
 import { isValidAccelerator } from '../lib/accelerator'
 import { listAudioInputDevices, type AudioInputDevice } from '../lib/audio-devices'
 import { CategoryIcon, type CategoryIconName } from './settings/controls'
@@ -66,6 +67,12 @@ export function SettingsView() {
   const [dictDraft, setDictDraft] = useState<DictionaryDraft>(EMPTY_DICTIONARY_DRAFT)
   /** フッターに出ているのが辞書の書きかけのエラーか。書きかけを片付けたら消すため */
   const draftErrorShown = useRef(false)
+  /** 覚えた言葉の候補（感動 E）。録音のたびに増えるので、画面に戻ったときにも読み直す */
+  const [learning, setLearning] = useState<LearningSummary | null>(null)
+
+  const refreshLearning = useCallback(async () => {
+    setLearning(await window.api.getLearning())
+  }, [])
 
   const refreshAudioDevices = useCallback(async () => {
     setAudioDevices(await listAudioInputDevices())
@@ -119,16 +126,18 @@ export function SettingsView() {
       setKeySaved(hasKey)
       await refreshMacPermissions()
       await refreshAudioDevices()
+      await refreshLearning()
     })()
-  }, [refreshMacPermissions, refreshAudioDevices])
+  }, [refreshMacPermissions, refreshAudioDevices, refreshLearning])
 
   useEffect(() => {
     const onFocus = (): void => {
       void refreshMacPermissions()
+      void refreshLearning()
     }
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
-  }, [refreshMacPermissions])
+  }, [refreshMacPermissions, refreshLearning])
 
   // ESC で閉じる。キー録音が使った ESC（defaultPrevented）と、その押しっぱなしの続きは無視する
   useEffect(() => {
@@ -143,6 +152,15 @@ export function SettingsView() {
   const update = useCallback<UpdateConfig>((key, value) => {
     setConfig((prev) => (prev ? { ...prev, [key]: value } : prev))
   }, [])
+
+  const dismissLearned = async (candidate: LearnedCandidate): Promise<void> => {
+    setLearning(await window.api.dismissLearned(candidate.from, candidate.to))
+  }
+
+  const clearLearning = async (): Promise<void> => {
+    if (!window.confirm('覚えた直し方の記録をすべて消します。辞書に入れた語はそのまま残ります。')) return
+    setLearning(await window.api.clearLearning())
+  }
 
   const openPane = async (kind: MacPermissionKind): Promise<void> => {
     await window.api.openMacPrivacyPane(kind)
@@ -201,6 +219,7 @@ export function SettingsView() {
         llmPriority: config.llmPriority,
         correctionCustomPrompt: config.correctionCustomPrompt.trim(),
         dictionary: config.dictionary,
+        termLearning: config.termLearning,
         doubleControl: config.doubleControl,
         soundEnabled: config.soundEnabled,
         microphoneDeviceId: config.microphoneDeviceId,
@@ -210,6 +229,8 @@ export function SettingsView() {
       setConfig(result.config)
       setSavedConfig(result.config)
       await refreshMacPermissions()
+      // 辞書に入れた候補の記録は、保存したときに main が消す
+      await refreshLearning()
       if (!result.hotkeyOk) {
         showHotkeyError(
           'ホットキーを登録できませんでした（他アプリと競合の可能性）。前の設定に戻しました'
@@ -232,6 +253,9 @@ export function SettingsView() {
 
   const isMac = window.api.platform === 'darwin'
   const categories = CATEGORIES.filter((c) => isMac || !c.macOnly)
+  // 画面で辞書に入れた（まだ保存していない）候補は数えない
+  const candidateCount =
+    learning?.candidates.filter((c) => !isCoveredByDictionary(c, config.dictionary)).length ?? 0
   const attention: Partial<Record<Category, string>> = {
     general: keySaved ? undefined : 'API キーが未設定です',
     dictionary: draftMessage ?? undefined,
@@ -256,6 +280,11 @@ export function SettingsView() {
           >
             <CategoryIcon name={c.id} />
             <span>{c.label}</span>
+            {c.id === 'dictionary' && candidateCount > 0 && (
+              <span className="category-count" title={`覚えた言葉の候補が ${candidateCount} 件あります`}>
+                {candidateCount}
+              </span>
+            )}
             {attention[c.id] && (
               <span className="category-dot" role="img" aria-label={attention[c.id]} />
             )}
@@ -280,7 +309,15 @@ export function SettingsView() {
         )}
         {category === 'correction' && <CorrectionPanel config={config} update={update} />}
         {category === 'dictionary' && (
-          <DictionaryPanel config={config} update={update} draft={dictDraft} setDraft={setDictDraft} />
+          <DictionaryPanel
+            config={config}
+            update={update}
+            draft={dictDraft}
+            setDraft={setDictDraft}
+            learning={learning}
+            onDismissLearned={(candidate) => void dismissLearned(candidate)}
+            onClearLearning={() => void clearLearning()}
+          />
         )}
         {category === 'hotkey' && <HotkeyPanel config={config} update={update} />}
         {category === 'permissions' && (

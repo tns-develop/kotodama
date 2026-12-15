@@ -11,6 +11,7 @@ import type { DictionaryEntry } from '@shared/dictionary'
 import { applyRuleDictionary, correctSegment } from './post-process'
 import { LatencyTrace } from './latency'
 import { CLIPS_MAX, formatClipList, insertMarkers, normalizeClip, type ClipText } from './clip-refs'
+import type { CorrectionSample } from './term-learning'
 
 type CorrectionEnd = (outcome: 'ok' | 'cut' | 'failed', serviceTier?: string) => void
 
@@ -173,6 +174,16 @@ export class TranscriptPipeline {
   /** 確定テキストを連結したもの（音声編集の指示文に使う） */
   rawText(): string {
     return joinSegments(this.segments.map((s) => s.raw ?? ''))
+  }
+
+  /**
+   * LLM 補正が間に合った区間の、補正にかけた文（ルール辞書の置換後）と補正後の文。
+   * 使うほど言葉を覚える（term-learning.ts）の材料。finalize の後に呼ぶ
+   */
+  correctionSamples(): CorrectionSample[] {
+    return this.segments.flatMap((s) =>
+      s.raw !== null && s.corrected !== null ? [{ input: s.ruled, output: s.corrected }] : []
+    )
   }
 
   /**
