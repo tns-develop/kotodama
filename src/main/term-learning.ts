@@ -185,6 +185,8 @@ function toTermFix(rawFrom: string, rawTo: string): TermFix | null {
   if (from.length < MISSPELLING_MIN_CHARS || from.length > FROM_MAX_CHARS) return null
   if (!to || to.length > TERM_MAX_CHARS) return null
   if (from === to) return null
+  // @ で始まるのはファイル参照（@src/main/recording.ts。感動 D）で、辞書の語ではない
+  if (to.startsWith('@')) return null
   if (hasForbiddenChars(from) || hasForbiddenChars(to)) return null
   if (PUNCTUATION.test(from) || PUNCTUATION.test(to)) return null
   // 語の表記はひらがなを含まないことが多い。含むのは言い回しの直し（だけど → ですが）
@@ -283,13 +285,14 @@ export class TermLearner {
     return this.pairs.size
   }
 
-  /** 1 回の録音の区間から直し方を覚える。見つけた直し方の数を返す */
-  observe(samples: readonly CorrectionSample[], today: string): number {
+  /** 1 回の録音の区間から直し方を覚える。skip が true を返す直し方は覚えない。見つけた直し方の数を返す */
+  observe(samples: readonly CorrectionSample[], today: string, skip?: (fix: TermFix) => boolean): number {
     let found = 0
     for (const { input, output } of samples) {
       const analysis = analyze(input, output)
       if (!analysis) continue
       for (const fix of analysis.fixes) {
+        if (skip?.(fix)) continue
         const key = pairKey(fix.from, fix.to)
         const record = this.pairs.get(key)
         if (record) {
@@ -465,17 +468,19 @@ function localDate(): string {
 
 /**
  * 1 回の録音の AI 補正の結果から直し方を覚える。見つけた直し方の数を返す。
+ * skip が true を返す直し方（プロジェクトのファイルへの直しなど）は覚えない。
  * 貼り付けの後に呼ぶ。失敗しても録音には響かせない
  */
 export function learnFromSession(
   samples: readonly CorrectionSample[],
-  dictionary: readonly DictionaryEntry[]
+  dictionary: readonly DictionaryEntry[],
+  skip?: (fix: TermFix) => boolean
 ): number {
   if (!samples.length) return 0
   try {
     const target = getLearner()
     const before = target.summary(dictionary).candidates.length
-    const found = target.observe(samples, localDate())
+    const found = target.observe(samples, localDate(), skip)
     persist(target)
     if (found) {
       const after = target.summary(dictionary).candidates.length

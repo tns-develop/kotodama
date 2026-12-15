@@ -1,4 +1,4 @@
-import { ipcMain } from 'electron'
+import { BrowserWindow, dialog, ipcMain } from 'electron'
 import { AppConfig, IPC, LongRecordingAction, MacPermissionKind, SetConfigResult } from '@shared/ipc'
 import { hasApiKey, loadConfig, saveApiKey, saveConfig } from './store'
 import {
@@ -10,6 +10,7 @@ import {
 } from './recording'
 import { applyDoubleControl, getActiveHotkey, registerHotkey } from './hotkeys'
 import { clearLearning, dismissLearned, forgetLearnedCovered, learningSummary } from './term-learning'
+import { inspectProjectFolder } from './project-terms'
 import { closeSettingsWindow, openSettingsWindow } from './windows'
 import {
   ensureMicrophoneAccess,
@@ -81,6 +82,23 @@ export function registerIpcHandlers(): void {
     return dismissLearned(from, to, dictionary)
   })
   ipcMain.handle(IPC.learningClear, () => clearLearning())
+
+  // --- 画面に見えている名前で書ける（感動 D）。フォルダは画面の「保存」で config に入る ---
+
+  ipcMain.handle(IPC.projectPickFolder, async (e) => {
+    const options: Electron.OpenDialogOptions = {
+      title: 'プロジェクトのフォルダを選ぶ',
+      properties: ['openDirectory']
+    }
+    const parent = BrowserWindow.fromWebContents(e.sender)
+    const result = parent ? await dialog.showOpenDialog(parent, options) : await dialog.showOpenDialog(options)
+    return result.canceled ? null : (result.filePaths[0] ?? null)
+  })
+  ipcMain.handle(IPC.projectInspect, (_e, folder: unknown) =>
+    typeof folder === 'string'
+      ? inspectProjectFolder(folder)
+      : { ok: false, error: 'フォルダの指定が正しくありません' }
+  )
 
   // --- OpenAI API キー（OS キーチェーン等に保存） ---
 

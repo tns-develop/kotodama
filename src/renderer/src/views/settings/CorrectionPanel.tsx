@@ -1,6 +1,7 @@
 import type { CorrectionLevel, CorrectionWait } from '@shared/ipc'
 import { CORRECTION_MODELS } from '@shared/models'
 import { SelectRow, SettingGroup, SettingRow, SwitchRow } from './controls'
+import { ProjectFilesGroup } from './ProjectFilesGroup'
 import type { ConfigPanelProps } from './types'
 
 const MODEL_OPTIONS = CORRECTION_MODELS.map((m) => ({ value: m.id as string, label: m.label }))
@@ -61,6 +62,9 @@ export function CorrectionPanel({ config, update }: ConfigPanelProps) {
           onChange={(v) => update('correctionWait', v)}
         />
       </SettingGroup>
+
+      {/* 前面のアプリとウィンドウ名を取れるのは macOS だけ */}
+      {window.api.platform === 'darwin' && <ProjectFilesGroup config={config} update={update} />}
 
       <SettingGroup title="音声編集">
         <SwitchRow

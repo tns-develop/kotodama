@@ -1,5 +1,6 @@
 import type { DictionaryEntry } from './dictionary'
 import type { LearningSummary } from './learning'
+import type { ProjectFolderStatus } from './project'
 import { DEFAULT_CORRECTION_MODEL, DEFAULT_STT_MODEL, MODEL_CATALOG_REV } from './models'
 
 export const IPC = {
@@ -27,13 +28,19 @@ export const IPC = {
   learningDismiss: 'learning:dismiss',
   /** 覚えた直し方の記録をすべて消す */
   learningClear: 'learning:clear',
+  /** プロジェクトのフォルダを選ぶダイアログを出す（感動 D） */
+  projectPickFolder: 'project:pickFolder',
+  /** プロジェクトのフォルダの状態（ファイルの数か、使えない理由） */
+  projectInspect: 'project:inspect',
   // main -> renderer
   recordingToggle: 'recording:toggle',
   recordingState: 'recording:state',
   /** オーバーレイ表示用の全文（区間をつないだもの）。受け取るたびに表示を置き換える */
   transcriptText: 'transcript:text',
   /** 録音中にコピーして、文に添えるテキストの数（感動 A の試作） */
-  clipCount: 'recording:clips'
+  clipCount: 'recording:clips',
+  /** AI 補正にファイル名を渡すプロジェクトの名前（感動 D） */
+  projectName: 'recording:project'
 } as const
 
 export type TranscriptionDelay = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
@@ -96,6 +103,13 @@ export interface AppConfig {
    * 記録は userData/learned-terms.json。辞書には設定画面で承認したものだけが入る
    */
   termLearning: boolean
+  /**
+   * プロジェクトのフォルダ（感動 D）。前面が VS Code 系のエディタで、ウィンドウ名にフォルダ名が出ているとき、
+   * そのファイル名の一覧を AI 補正に渡す。macOS だけ。「すべて初期値に戻す」の対象外
+   */
+  projectFolders: string[]
+  /** プロジェクトのファイルを @ 付きのパス（Claude Code のファイル参照の形）で書くか。既定 true */
+  projectFileMentions: boolean
   /** 既存 STT を新既定へ寄せ済みか。設定UIには出さない */
   modelCatalogRev: number
   /** 修飾キーで録音開始/終了するか（Windows=Alt+Ctrl 1回、他=Control ダブルタップ開始・1回終了 / uiohook） */
@@ -127,6 +141,8 @@ export function getDefaultConfig(platform: KotodamaPlatform): AppConfig {
     correctionCustomPrompt: '',
     dictionary: [],
     termLearning: true,
+    projectFolders: [],
+    projectFileMentions: true,
     modelCatalogRev: MODEL_CATALOG_REV,
     doubleControl: true,
     soundEnabled: true,
@@ -188,6 +204,8 @@ export interface KotodamaApi {
   onTranscript(cb: (text: string) => void): Unsubscribe
   /** 録音中にコピーして、文に添えるテキストの数 */
   onClips(cb: (count: number) => void): Unsubscribe
+  /** AI 補正にファイル名を渡すプロジェクトの名前 */
+  onProject(cb: (name: string) => void): Unsubscribe
   sendPcm(buf: ArrayBuffer): void
   sendAudioEnd(): void
   reportAudioError(message: string): void
@@ -209,4 +227,7 @@ export interface KotodamaApi {
   getLearning(): Promise<LearningSummary>
   dismissLearned(from: string, to: string): Promise<LearningSummary>
   clearLearning(): Promise<LearningSummary>
+  /** プロジェクトのフォルダを選ぶ。やめたら null */
+  pickProjectFolder(): Promise<string | null>
+  inspectProjectFolder(folder: string): Promise<ProjectFolderStatus>
 }

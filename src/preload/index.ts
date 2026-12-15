@@ -10,6 +10,7 @@ import {
   ToggleRecordingPayload
 } from '@shared/ipc'
 import type { LearningSummary } from '@shared/learning'
+import type { ProjectFolderStatus } from '@shared/project'
 
 /**
  * IPC リスナーを登録し、解除関数を返す。StrictMode の二重マウントや再レンダーで
@@ -28,6 +29,7 @@ const api: KotodamaApi = {
   onState: (cb) => listen<RecordingStatePayload>(IPC.recordingState, (payload) => cb(payload)),
   onTranscript: (cb) => listen<string>(IPC.transcriptText, (text) => cb(text)),
   onClips: (cb) => listen<number>(IPC.clipCount, (count) => cb(count)),
+  onProject: (cb) => listen<string>(IPC.projectName, (name) => cb(name)),
   sendPcm: (buf) => ipcRenderer.send(IPC.audioPcm, buf),
   sendAudioEnd: () => ipcRenderer.send(IPC.audioEnd),
   reportAudioError: (message) => ipcRenderer.send(IPC.audioError, message),
@@ -50,7 +52,10 @@ const api: KotodamaApi = {
   getLearning: () => ipcRenderer.invoke(IPC.learningSummary) as Promise<LearningSummary>,
   dismissLearned: (from, to) =>
     ipcRenderer.invoke(IPC.learningDismiss, from, to) as Promise<LearningSummary>,
-  clearLearning: () => ipcRenderer.invoke(IPC.learningClear) as Promise<LearningSummary>
+  clearLearning: () => ipcRenderer.invoke(IPC.learningClear) as Promise<LearningSummary>,
+  pickProjectFolder: () => ipcRenderer.invoke(IPC.projectPickFolder) as Promise<string | null>,
+  inspectProjectFolder: (folder) =>
+    ipcRenderer.invoke(IPC.projectInspect, folder) as Promise<ProjectFolderStatus>
 }
 
 contextBridge.exposeInMainWorld('api', api)

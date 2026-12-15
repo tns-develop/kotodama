@@ -220,6 +220,8 @@ export function SettingsView() {
         correctionCustomPrompt: config.correctionCustomPrompt.trim(),
         dictionary: config.dictionary,
         termLearning: config.termLearning,
+        projectFolders: config.projectFolders,
+        projectFileMentions: config.projectFileMentions,
         doubleControl: config.doubleControl,
         soundEnabled: config.soundEnabled,
         microphoneDeviceId: config.microphoneDeviceId,
@@ -243,12 +245,16 @@ export function SettingsView() {
     }
   }
 
-  /** 辞書は API キーと同じく利用者のデータなので残す */
+  /** 辞書とプロジェクトのフォルダは、API キーと同じく利用者のデータなので残す */
   const onReset = (): void => {
     const defaults = getDefaultConfig(window.api.platform)
-    setConfig({ ...defaults, dictionary: config.dictionary })
+    setConfig({ ...defaults, dictionary: config.dictionary, projectFolders: config.projectFolders })
     void refreshMacPermissions()
-    setMessage('すべて初期値に戻しました（辞書と API キーはそのまま。未保存）', 'info', RESULT_MESSAGE_MS)
+    setMessage(
+      'すべて初期値に戻しました（辞書・プロジェクトのフォルダ・API キーはそのまま。未保存）',
+      'info',
+      RESULT_MESSAGE_MS
+    )
   }
 
   const isMac = window.api.platform === 'darwin'

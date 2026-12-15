@@ -165,21 +165,45 @@ function formatGlossary(dictionary: readonly DictionaryEntry[]): string {
   return `【用語集】（話者がよく使う語。文中に出てきたら、この表記で書く。括弧内は誤って書き起こされやすい形）\n${lines.join('\n')}`
 }
 
+/** AI 補正に渡すプロジェクトのファイル名（感動 D）。前面のエディタで開いているプロジェクトのときだけ */
+export interface ProjectFilesPrompt {
+  /** フォルダ名 */
+  name: string
+  /** フォルダからの相対パス */
+  files: readonly string[]
+  /** パスの先頭に @ を付ける（Claude Code のファイル参照の形） */
+  mention: boolean
+}
+
+/** プロジェクトのファイル名の一覧と、ファイルを指す言い方をパスに直す指示 */
+function formatProjectFiles(project: ProjectFilesPrompt): string {
+  const form = project.mention ? '先頭に @ を付けたパス（例: @src/user-service.ts）' : 'パス（例: src/user-service.ts）'
+  return `【プロジェクトのファイル】（話者がいま開いているプロジェクト「${project.name}」のファイル。話者がこの一覧のファイルを指していると判断できるときだけ、そのファイルを${form}で書く）
+- ファイルは、読み（ティーエス→.ts、ジェイソン→.json）や名前の一部・カタカナで言われることがある（例: ユーザーサービスのティーエス→user-service.ts）
+- 一覧にないパスを作らない。どのファイルか決められないときは直さない
+- ファイルを指していない普通の語は変えない
+- ファイル名をパスに直すのは表記の修正であり、【してはいけないこと】の「言い回しを変える」には当たらない
+ファイルの一覧:
+${project.files.join('\n')}`
+}
+
 /**
  * 組み込みの system prompt の末尾に、ユーザーが設定画面で書いた追加ルールと用語集を付ける。
  * 固定部分を先頭に揃えておく（プロンプトキャッシュが効くよう、変わる部分は末尾に置く）。
- * 並びは「固定部分 → 追加ルール → 用語集」。録音ごとに変わる語（プロジェクトの語など）を足すときは、さらに後ろに置く。
+ * 並びは「固定部分 → 追加ルール → 用語集 → プロジェクトのファイル」。後ろほど録音ごとに変わりやすい
  */
 export function withCustomRules(
   basePrompt: string,
   customPrompt: string,
-  dictionary: readonly DictionaryEntry[] = []
+  dictionary: readonly DictionaryEntry[] = [],
+  project: ProjectFilesPrompt | null = null
 ): string {
   let prompt = basePrompt
   const custom = customPrompt.trim().slice(0, CUSTOM_PROMPT_MAX_CHARS)
   if (custom) prompt += `\n\n【ユーザー指定の用語・表記ルール】（上のルールより優先）\n${custom}`
   const glossary = formatGlossary(dictionary)
   if (glossary) prompt += `\n\n${glossary}`
+  if (project?.files.length) prompt += `\n\n${formatProjectFiles(project)}`
   return prompt
 }
 
@@ -200,14 +224,16 @@ export async function correctSegment(
   config: AppConfig,
   apiKey: string,
   signal: AbortSignal,
-  dictionary: readonly DictionaryEntry[]
+  dictionary: readonly DictionaryEntry[],
+  project: ProjectFilesPrompt | null = null
 ): Promise<ChatCompletionResult | null> {
   return requestChatCompletion({
     model: config.correctionModel,
     systemPrompt: withCustomRules(
       correctionSystemPrompt(config.correctionLevel),
       config.correctionCustomPrompt,
-      dictionary
+      dictionary,
+      project
     ),
     userContent: buildUserContent(ruled, context),
     apiKey,

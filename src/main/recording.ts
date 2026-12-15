@@ -3,6 +3,7 @@
  * 状態（recording / currentState / sttSession）をこのモジュールが所有する。
  */
 import { globalShortcut } from 'electron'
+import { basename } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import {
   AppConfig,
@@ -23,6 +24,8 @@ import { preconnectChat } from './chat'
 import { captureSelectionIfAny } from './selection'
 import { ClipboardWatcher } from './clipboard-watch'
 import { learnFromSession } from './term-learning'
+import { resolveProject, type ProjectResolution } from './project-terms'
+import type { ProjectFilesPrompt } from './post-process'
 import { applyVoiceEdit } from './voice-edit'
 import { setCtrlKeyMode } from './global-keys'
 import { ensureMicrophoneAccess, runMacPermissionOnboarding } from './permissions'
@@ -69,6 +72,8 @@ const CORRECTION_BUDGET_MS: Record<CorrectionWait, number> = {
 }
 /** 停止後に STT の確定が来ないときの保険 */
 const FINALIZE_TIMEOUT_MS = 8000
+/** 前面のプロジェクトを調べる上限。超えたらファイル名なしで補正する（補正を待たせ続けない） */
+const PROJECT_LOOKUP_TIMEOUT_MS = 3000
 
 /** オーバーレイに出す選択テキストの表示上限 */
 const SELECTION_PREVIEW_LENGTH = 24
@@ -142,6 +147,36 @@ function clearFinalizeTimer(): void {
 function stopClipWatcher(): void {
   clipWatcher?.stop()
   clipWatcher = null
+}
+
+/** 前面のエディタで開いているプロジェクトを調べる（感動 D）。失敗・時間切れは null */
+function lookUpProject(folders: readonly string[]): Promise<ProjectResolution | null> {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      console.warn('[kotodama] project lookup timed out')
+      resolve(null)
+    }, PROJECT_LOOKUP_TIMEOUT_MS)
+  })
+  const lookup = resolveProject(folders).catch((err) => {
+    console.warn('[kotodama] project lookup failed:', err instanceof Error ? err.message : err)
+    return null
+  })
+  return Promise.race([lookup, timeout]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
+}
+
+/** 調べた結果をログに出す。ウィンドウ名そのものは出さない */
+function logProject(resolution: ProjectResolution | null): void {
+  if (!resolution) return
+  const { app, how, titleError, project } = resolution
+  const title = titleError ? `, window title unavailable: ${titleError}` : ''
+  console.log(
+    project
+      ? `[kotodama] project: ${project.name} (${project.files.length} files) via ${how}, app=${app}${title}`
+      : `[kotodama] project: none (${how}), app=${app ?? 'unknown'}${title}`
+  )
 }
 
 /** 長時間録音まわりのタイマーとダイアログをリセット */
@@ -262,6 +297,10 @@ async function startRecording(): Promise<void> {
   void runMacPermissionOnboarding()
 
   const config = loadConfig()
+  // 前面のエディタで開いているプロジェクトのファイル名を AI 補正に渡す（感動 D）。開始を待たせないよう並行して調べる。
+  // 選択の検出（Cmd+C）より前に始め、前面のアプリとウィンドウが変わらないうちに読む
+  const projectLookup =
+    config.llmCorrection && config.projectFolders.length ? lookUpProject(config.projectFolders) : null
   // 選択テキストがあれば音声編集モードに入る。await を含むため recording=true より前に
   // 済ませる（recording=true から adapter.connect までは同期で通す必要がある）
   editOriginalText = config.voiceEditEnabled ? await captureSelectionIfAny() : null
@@ -309,11 +348,26 @@ async function startRecording(): Promise<void> {
     keywords: keywordCount,
     dictTerms: usesLlm ? dictionary.length : undefined
   })
+  // 音声編集には渡さない（04 の案どおり、表記補正だけ）
+  const sessionProject: Promise<ProjectFilesPrompt | null> | null =
+    correct && projectLookup
+      ? projectLookup.then((resolution) => {
+          logProject(resolution)
+          // どのアプリで使われ、どれだけ当たったか（ウィンドウ名で選べたか）を見るため
+          sessionTrace.setMeta({
+            app: resolution?.app ?? undefined,
+            project: resolution?.how ?? 'timeout',
+            projectFiles: resolution?.project?.files.length ?? 0
+          })
+          return resolution?.project ? { ...resolution.project, mention: config.projectFileMentions } : null
+        })
+      : null
   const sessionPipeline = new TranscriptPipeline({
     config,
     apiKey,
     correct,
     dictionary,
+    project: sessionProject ?? undefined,
     trace: sessionTrace,
     onDisplayText: (text) => broadcast(IPC.transcriptText, text)
   })
@@ -369,6 +423,10 @@ async function startRecording(): Promise<void> {
     if (!recording) return
     setState('recording')
     startLongRecordingWatch()
+    // ファイル名を渡すプロジェクトをピルに出す（「接続中」に切り替わるときに消されないよう、聞き取り中になってから）
+    void sessionProject?.then((project) => {
+      if (project && pipeline === sessionPipeline && recording) broadcast(IPC.projectName, project.name)
+    })
   }
   sendToggle(true)
 
@@ -382,7 +440,8 @@ async function startRecording(): Promise<void> {
       config,
       apiKey,
       usesLlm,
-      dictionary
+      dictionary,
+      sessionProject
     )
 }
 
@@ -448,7 +507,8 @@ async function finishSession(
   config: AppConfig,
   apiKey: string,
   usesLlm: boolean,
-  dictionary: readonly DictionaryEntry[]
+  dictionary: readonly DictionaryEntry[],
+  sessionProject: Promise<ProjectFilesPrompt | null> | null
 ): Promise<void> {
   sessionTrace.mark('audioEnd')
   sessionTrace.setMeta({ audio: `${(appendedBytes / PCM_BYTES_PER_SEC).toFixed(1)}s` })
@@ -523,7 +583,14 @@ async function finishSession(
     sessionTrace.setMeta({ chars: text.length })
     // 使うほど言葉を覚える（感動 E）。LLM 補正の直し方を記録する。貼り付けの後なので待ち時間には入らない
     if (!editOriginal && config.llmCorrection && config.termLearning) {
-      const found = learnFromSession(sessionPipeline.correctionSamples(), dictionary)
+      // プロジェクトのファイルへの直し（レコーディングのティーエス → @src/main/recording.ts）は辞書の語にしない
+      const project = sessionProject ? await sessionProject : null
+      const paths = project ? new Set(project.files.flatMap((f) => [f, basename(f)])) : null
+      const found = learnFromSession(
+        sessionPipeline.correctionSamples(),
+        dictionary,
+        paths ? (fix) => paths.has(fix.to.replace(/^@/, '')) : undefined
+      )
       sessionTrace.setMeta({ learnedFixes: found })
     }
     sessionTrace.report()

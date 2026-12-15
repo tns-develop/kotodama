@@ -8,7 +8,7 @@
 import { performance } from 'node:perf_hooks'
 import { AppConfig } from '@shared/ipc'
 import type { DictionaryEntry } from '@shared/dictionary'
-import { applyRuleDictionary, correctSegment } from './post-process'
+import { applyRuleDictionary, correctSegment, type ProjectFilesPrompt } from './post-process'
 import { LatencyTrace } from './latency'
 import { CLIPS_MAX, formatClipList, insertMarkers, normalizeClip, type ClipText } from './clip-refs'
 import type { CorrectionSample } from './term-learning'
@@ -43,6 +43,11 @@ export interface PipelineOptions {
   correct: boolean
   /** このセッションの用語辞書。確定した区間の置換と、LLM 補正の用語集に使う */
   dictionary: readonly DictionaryEntry[]
+  /**
+   * LLM 補正に渡すプロジェクトのファイル名（感動 D）。録音開始と並行して調べるので Promise で受け、
+   * 補正を始めるときに待つ（ふつうは最初の区間が確定する前に終わっている）
+   */
+  project?: Promise<ProjectFilesPrompt | null>
   trace: LatencyTrace
   /** オーバーレイに出す全文が変わったときに呼ばれる */
   onDisplayText: (text: string) => void
@@ -298,14 +303,11 @@ export class TranscriptPipeline {
     seg.controller = controller
     seg.endCorrection = end
     seg.correctionStartedAt = performance.now()
-    seg.correction = correctSegment(
-      seg.ruled,
-      this.contextBefore(seg),
-      config,
-      apiKey,
-      controller.signal,
-      dictionary
-    )
+    const context = this.contextBefore(seg)
+    seg.correction = (this.opts.project ?? Promise.resolve(null))
+      .then((project) =>
+        correctSegment(seg.ruled, context, config, apiKey, controller.signal, dictionary, project)
+      )
       .then((result) => {
         if (result && !controller.signal.aborted) {
           seg.corrected = result.content

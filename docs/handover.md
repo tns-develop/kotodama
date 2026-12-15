@@ -71,6 +71,8 @@ src/
 │   ├── voice-edit.ts     # 選択テキストの書き換え (gpt-5.4-nano)
 │   ├── chat.ts           # Chat Completions 共通呼び出し (post-process / voice-edit)
 │   ├── term-learning.ts  # 使うほど言葉を覚える（補正の前後の差から直し方を記録し、辞書の候補にする）
+│   ├── front-app.ts      # 前面のアプリ（lsappinfo）とウィンドウ名（AX を JXA から）。macOS だけ
+│   ├── project-terms.ts  # 前面のエディタで開いているプロジェクトのファイル名を集め、AI 補正に渡す
 │   ├── clipboard-watch.ts / clip-refs.ts  # 録音中のコピーを文に添える（感動 A の試作）
 │   ├── store.ts          # safeStorage (APIキー), config.json
 │   └── permissions.ts    # マイク / アクセシビリティ案内
@@ -87,7 +89,8 @@ src/
     ├── ipc.ts            # IPC チャンネル名・型・DEFAULT_CONFIG
     ├── models.ts         # STT・補正モデルの一覧、モデルごとの項目の違い（language / keywords）
     ├── dictionary.ts     # 用語辞書の型・上限・検査
-    └── learning.ts       # 覚えた言葉の候補の型と、候補を辞書に入れる処理
+    ├── learning.ts       # 覚えた言葉の候補の型と、候補を辞書に入れる処理
+    └── project.ts        # プロジェクトのフォルダの検査・上限
 ```
 
 ---
@@ -341,7 +344,7 @@ npm run dev
 
 | 項目 | 実装内容 |
 | --- | --- |
-| **辞書のデータ** | `AppConfig.dictionary: DictionaryEntry[]`（既定 `[]`）。1 件は `{ term, misspellings, source }`（書きたい表記 / 誤りやすい書き方 / 語の入口）。型・上限・検査は [`shared/dictionary.ts`](../src/shared/dictionary.ts)。`source` は `manual`（手動）/ `learned`（学習して承認した語、感動 E）/ `project`（プロジェクトから集めた語、感動 D）。`learned` は 2026-12-15 から使う（下の「使うほど言葉を覚える」）。`project` はまだ使っていない。`project` の語は config に保存せず、録音開始時に足す想定 |
+| **辞書のデータ** | `AppConfig.dictionary: DictionaryEntry[]`（既定 `[]`）。1 件は `{ term, misspellings, source }`（書きたい表記 / 誤りやすい書き方 / 語の入口）。型・上限・検査は [`shared/dictionary.ts`](../src/shared/dictionary.ts)。`source` は `manual`（手動）/ `learned`（学習して承認した語、感動 E）/ `project`（プロジェクトから集めた語、感動 D）。`learned` は 2026-12-15 から使う（下の「使うほど言葉を覚える」）。`project` はまだ使っていない（感動 D の最小の実装はファイル名を辞書の語にせず、AI 補正の prompt に別の一覧として渡す。下の「画面に見えている名前で書ける」） |
 | **辞書をまとめる場所** | [`recording.ts`](../src/main/recording.ts) の `startRecording()` の 1 か所。ここで決めた配列を STT・置換・補正・音声編集に渡す。感動 D・E の語はここで足す |
 | **上限と検査** | 100 件、1 語 40 文字、誤りやすい書き方は 1 件 5 個まで・それぞれ 2 文字以上（1 文字の置換は文を壊す）。`<` `>` 改行は受け付けない（keywords にあると API がセッションの設定ごと拒否する）。表記と誤りやすい書き方の重複は、英字の大文字小文字を区別せずに弾く。登録時（設定画面の `entryError()`）と `loadConfig()`（`sanitizeDictionary()`。手で編集した config.json の不正な語を落とす）で同じ検査を使う |
 | **文字起こしのヒント** | `sttKeywordFields()`（[`models.ts`](../src/shared/models.ts)、`sttLanguageFields()` と同じ形）が `session.update` の `audio.input.transcription.keywords` に表記を入れる。対応モデルは許可リストで持ち、今は `gpt-live-transcribe` だけ。`gpt-realtime-whisper` には送らない（公式に対応の記載がない）。送る直前にも `<` `>` 改行を除く。ログは接続時に `connecting: ... keywords=N`、`session.updated` を受けたら応答に載っている数を `session updated: keywords=N` |
@@ -408,7 +411,7 @@ npm run dev
 | **設定** | `AppConfig.termLearning`（既定 `true`）。設定の「辞書」→「使うほど言葉を覚える」。AI 補正が OFF のとき・音声編集では覚えない。辞書には勝手に入れないので既定 ON にした |
 | **材料** | `TranscriptPipeline.correctionSamples()`（[`transcript-pipeline.ts`](../src/main/transcript-pipeline.ts)）。補正が間に合った区間の、補正にかけた文（ルール辞書の置換後）と補正後の文。置換後の文と比べるので、辞書に入った語は AI 補正が直さなくなり、自然に数えなくなる。`finishSession()` が貼り付けの後に `learnFromSession()` を呼ぶ（待ち時間に入らない。失敗しても録音には響かせない） |
 | **差の取り方** | 新規 [`term-learning.ts`](../src/main/term-learning.ts)。区間ごとに文字単位の差（最長共通部分列。文字数の積が 25 万を超える長い区間は飛ばす）を取り、続けて変わった部分を 1 つの直し方にする。差の端が英字・カタカナで隣の変わらない文字も同じ種類なら、語の続きとして取り込む（「タイプScript → TypeScript」「kubeコントロール → kubectl」。英字の語の中の `.` `-` も含めるが、外側の端には付けない）。漢字・ひらがなは語の切れ目が分からないので取り込まない |
-| **覚えない直し方** | 元の表記が 2 文字未満か 16 文字以上、直した後が 41 文字以上、削除だけ（フィラーを消した、など）、直した後にひらがなを含む（言い回しの直し: だけど → ですが）、句読点・括弧・引用符を含む、数字だけへの直し（十五 → 15）、`<` `>` 改行を含む |
+| **覚えない直し方** | 元の表記が 2 文字未満か 16 文字以上、直した後が 41 文字以上、削除だけ（フィラーを消した、など）、直した後にひらがなを含む（言い回しの直し: だけど → ですが）、句読点・括弧・引用符を含む、数字だけへの直し（十五 → 15）、`<` `>` 改行を含む。直した後が `@` で始まるもの（ファイル参照）と、その録音で AI 補正に渡したプロジェクトのファイルへの直し（感動 D。辞書の語にすると、別のプロジェクトでも置き換わるため）も覚えない |
 | **回数** | 直し方ごとに「直した回数」と「そのままだった回数」（元の表記が出てきたのに AI 補正が直さなかった回数。辞書の置換と同じ当たり方で数える）を記録する。元の表記の英字の大文字小文字は区別せずにまとめる。候補になるのは、直した回数が 3 回以上（`LEARN_MIN_FIXES`）で、そのままだった回数が直した回数より少なく、保存済みの辞書がまだ扱っていない（どの語の誤りやすい書き方にも入っていない）もの。直した回数の多い順に 30 件まで |
 | **記録** | `userData/learned-terms.json`（`{ version: 1, pairs: [{ from, to, fixes, kept, lastFixed, dismissed }] }`）。文そのものは残さない。録音のたびに書くので config.json とは分けた。一時ファイルに書いてから置き換える。300 件を超えたら、直した回数が少なく古いものから消す。読み込み時に形の崩れた記録は落とす |
 | **設定画面** | 「辞書」の先頭に「覚えた言葉の候補（N）」（[`DictionaryPanel.tsx`](../src/renderer/src/views/settings/DictionaryPanel.tsx)）。1 件は「kube ← クベ」と、直した回数・そのままだった回数。「辞書に入れる」は `addLearnedCandidate()`（[`shared/learning.ts`](../src/shared/learning.ts)）で、同じ表記の語があればその誤りやすい書き方に足し（入口は変えない）、なければ `source: 'learned'` の語として足す（一覧に「学習」の札）。検査は手で登録するときと同じで、通らない候補は理由を出してボタンを無効にする。語の編集中も無効。ほかの辞書の変更と同じく「保存」で反映する。「外す」はすぐに記録へ反映し、その直し方はもう候補に出さない。保存すると main が辞書の扱う直し方の記録を消す（`forgetLearnedCovered()`。辞書から消したあと、また直されたら候補に戻る）。サイドバーの「辞書」に候補の数を出す。末尾に ON/OFF、記録している直し方の数、「記録を消す」（確認ダイアログあり） |
@@ -429,6 +432,38 @@ npm run dev
 - 差の切り出しで拾えない直し方（漢字の語の一部だけが変わる、英字とカタカナが入り組む）がどれくらいあるか
 - 「そのままだった回数」で、文脈で書き分ける語（以降 / 移行、回収 / 改修）を見分けられるか
 - 実機で learned-terms.json が書けるか（配布ビルドの userData）
+
+### 画面に見えている名前で書ける（感動 D の最小の実装。2026-12-15 実装済み・実機確認待ち）
+
+[usability-roadmap](./usability-roadmap/README.md) の感動 D（[04-delight-ideas.md](./usability-roadmap/04-delight-ideas.md)）。録音を始めたときに前面が VS Code 系のエディタなら、ウィンドウ名から開いているプロジェクトを選び、そのファイル名の一覧を AI 補正に渡す。「レコーディングのティーエス」が「@src/main/recording.ts」と書けるようにする。04 の「最小の試作」（フォルダを 1 つ登録してファイル名だけ渡す）に、ウィンドウ名でのフォルダ選びを足した。関数名と文字起こしのヒント（`keywords`）への受け渡しは後回し。macOS だけ。
+
+| 項目 | 実装内容 |
+| --- | --- |
+| **設定** | `AppConfig.projectFolders: string[]`（既定 `[]`、10 個まで）と `projectFileMentions`（既定 `true`。`@` 付きのパスで書く）。設定の「AI補正」→「プロジェクトのファイル名（試作）」（[`ProjectFilesGroup.tsx`](../src/renderer/src/views/settings/ProjectFilesGroup.tsx)、macOS だけ表示）。フォルダはダイアログで選び（IPC `project:pickFolder`）、ほかの設定と同じく「保存」で反映する。フォルダごとに渡すファイルの数か使えない理由を出す（IPC `project:inspect`）。同じ名前のフォルダが 2 つあれば、ウィンドウ名で見分けられないと出す。`loadConfig()` で絶対パス以外・重複を落とす（[`shared/project.ts`](../src/shared/project.ts)）。「すべて初期値に戻す」の対象外 |
+| **前面のアプリ** | 新規 [`front-app.ts`](../src/main/front-app.ts)。`lsappinfo front` と `lsappinfo info -only bundleid -only pid` で取る（追加の許可なし、約 10ms）。VS Code・Insiders・VSCodium・Cursor・Windsurf のときだけ先へ進む（`EDITOR_BUNDLE_IDS`） |
+| **ウィンドウ名** | アクセシビリティの仕組み（AX）で、前面のアプリのフォーカスのあるウィンドウの `AXTitle` を読む。`osascript -l JavaScript` の JXA から `AXUIElementCopyAttributeValue` を呼ぶ（約 70ms）。関数の型を `ObjC.bindFunction` で明示する（明示しないと CF の値の受け渡しで JXA が落ちる例があった）。kotodama がキー送出のために持っているアクセシビリティの許可で読め、許可がなければエラー番号（-25211 / -25204）が返るだけでダイアログは出ない。別のプロセスなので、落ちても kotodama は止まらない。**nut.js の `getWindowTitle` は使わない**: ウィンドウ一覧の名前（`kCGWindowName`）を読むので画面収録の許可が要り、許可がないと nut.js の包み（`permissionCheck.js`）が許可を求めるダイアログを出す |
+| **フォルダの選び方** | 新規 [`project-terms.ts`](../src/main/project-terms.ts) の `matchProjectFolder()`。ウィンドウ名を「 — 」（Windows は「 - 」）で区切り、登録したフォルダの名前と一致する部分があればそのフォルダ（未保存の印「●」は除く。部分一致はしない。同じ名前が 2 つなら選ばない）。ウィンドウ名が読めないときは、登録が 1 つだけならそれを使う。読めたのに一致しなければ使わない（別のプロジェクトを開いている） |
+| **ファイルの集め方** | `git ls-files`（追跡中と、無視していない新しいファイル）。`-z` と `core.quotepath=false` で日本語のファイル名もそのまま読む。画像・音声・フォント・圧縮・ロックファイル・`.map` などは除く。多いときは 300 件（`PROJECT_FILES_MAX`）まで、作業中の新しいファイル → 最近 200 コミットで変更したもの → 浅い順。5 分ごとに作り直す。git は `/opt/homebrew/bin` `/usr/local/bin` を先に探し、`/usr/bin/git` は `xcode-select -p` が通るときだけ使う（開発ツールがないとインストールのダイアログを出すため） |
+| **いつ調べるか** | `startRecording()` で、AI 補正が ON でフォルダを登録しているとき、選択の検出（Cmd+C）より前に並行して始める（開始を待たせない。ピルは `showInactive()` なので前面は変わらない）。3 秒で打ち切る。音声編集には渡さない。`TranscriptPipeline` は区間の補正を始めるときにこの結果を待つ（ふつうは最初の区間が確定する前に終わっている） |
+| **AI 補正への渡し方** | `withCustomRules()` の末尾、用語集のさらに後ろに【プロジェクトのファイル】として一覧を付ける（並びは固定部分 → 追加ルール → 用語集 → ファイル。後ろほど録音ごとに変わる）。指示は「ファイルを指していると判断できるときだけ一覧のパスで書く・一覧にないパスを作らない・ファイルを指していない普通の語は変えない・パスに直すのは表記の修正」。プロジェクトがなければ prompt は今までと 1 文字も同じ |
+| **ピル** | 聞き取り中と確定処理中に「kotodama のファイル名で書きます」のチップを出す（IPC `recording:project`） |
+| **計測・ログ** | `latency.jsonl` に `app`（前面のアプリのバンドル ID）、`project`（`window-title` / `only-folder` / `no-match` / `not-editor` / `no-app` / `files-failed` / `timeout`）、`projectFiles`（渡したファイルの数）。AI 補正 ON でフォルダを登録しているときだけ。ログは `project: kotodama (81 files) via window-title, app=com.microsoft.VSCode`。ウィンドウ名が読めなければ `window title unavailable: AX -25211`。ウィンドウ名そのものは出さない |
+
+**確かめたこと**
+
+- `npm run typecheck` と `npm run build` が通る
+- この Mac で、前面のアプリ（VS Code）が取れる。作業中のシェル（アクセシビリティの許可なし）からはウィンドウ名が読めず（AX -25211）、登録が 1 つならそのフォルダのファイル 81 件を渡す。所要 70〜130ms。作業中の新しいファイルが先頭、日本語のファイル名もそのまま
+- JXA で CF の値を受け取る書き方（`bindFunction` で `id *`）が正しく動くことを、許可の要らない関数で確かめた
+- 関数に例を通し、23 項目が期待どおり（ウィンドウ名からのフォルダ選び 10 通り、設定の検査、353 ファイル（画像とロックファイルを除く）のリポジトリで 300 件に切って作業中・最近変更したものが先・無視したファイルと画像が入らない、prompt の並びと `@` の有無・プロジェクトなしで今までと同じ、学習がファイルへの直しを覚えない）
+- 補正は、プロジェクトを調べ終わるまで待ってから始まる（パイプラインに区間を流して確かめた）
+- 設定画面を偽の API で描いて画面写しで見た。フォルダの状態（81 件・4,210 件のうち 300 件・git でない）、削除・追加・保存
+
+**未確認**
+
+- kotodama 本体（アクセシビリティの許可あり）から、VS Code のウィンドウ名が読めるか。読めなければ、ログに `window title unavailable` が出て、登録が 1 つのときだけ働く
+- AI 補正が、話したファイルを正しいパスに直すか。ファイルを指していない普通の語（「レコーディング」の話）までパスにしないか
+- Claude Code（VS Code 拡張・端末版）が、貼った `@src/main/recording.ts` をファイル参照として扱うか
+- ファイル名の一覧で prompt が長くなった分（見込みで 81 件なら約 1,000 トークン、300 件なら数千トークン）、補正がどれだけ遅くなるか。`latency.jsonl` の `projectFiles` で分けて比べる
 
 ### UX
 
