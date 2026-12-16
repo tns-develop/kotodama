@@ -10,13 +10,12 @@
  * 動いているプログラムが止まるので、クリップボードに入れるだけにする。
  * キーの中身は、kotodama のホットキーかどうかの照らし合わせにだけ使い、記録しない
  */
-import { clipboard } from 'electron'
 import { getFrontApp, type FrontApp } from './front-app'
 import { isActivityWatching, setActivityListener, uiohookKeyTable, type InputActivity } from './global-keys'
 import { acceleratorToStroke, sameStroke, type KeyStroke } from './key-match'
 import { pressWithModifier, wasSentByKotodama } from './keyboard'
 import { ensureAccessibilityAccess } from './permissions'
-import { injectText } from './text-injector'
+import { copyText, injectText } from './text-injector'
 
 /** 置き換えない理由 */
 export type FixBlock =
@@ -29,6 +28,7 @@ export type FixBlock =
   | 'terminal'
   | 'not-watching'
   | 'no-access'
+  | 'sent'
 
 /** 「…ので、置き換えませんでした」の形でピルと履歴に出す */
 const BLOCK_REASONS: Record<FixBlock, string> = {
@@ -40,7 +40,8 @@ const BLOCK_REASONS: Record<FixBlock, string> = {
   'unknown-app': '貼った先のアプリを確かめられないので',
   terminal: 'ターミナルでは取り消しが効かないので',
   'not-watching': '貼ったあとの操作を見張れないので',
-  'no-access': 'アクセシビリティの許可がないので'
+  'no-access': 'アクセシビリティの許可がないので',
+  sent: '貼ったあとに送信したので'
 }
 
 /** 取り消しが効かない・Cmd+Z が別の意味になるアプリ（ターミナル） */
@@ -195,7 +196,7 @@ export async function deliverFix(fixed: string): Promise<FixDelivery> {
   const current = target
   const block = await replaceBlock(current)
   if (block) {
-    clipboard.writeText(fixed)
+    copyText(fixed)
     if (enabled) {
       target = { text: fixed, app: current?.app ?? Promise.resolve(null), pastedAt: Date.now(), blocked: block }
     }

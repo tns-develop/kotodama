@@ -240,6 +240,16 @@ export function broadcast(channel: string, payload?: unknown): void {
   }
 }
 
+/** ピルにだけ送る（音量のように回数の多いものを、ほかの画面に送らない） */
+export function sendToOverlay(channel: string, payload?: unknown): void {
+  if (overlayWindow && !overlayWindow.isDestroyed()) overlayWindow.webContents.send(channel, payload)
+}
+
+/** 出している知らせ（Claude Code の知らせを出し直すかの判断に使う） */
+export function currentOverlayNotice(): OverlayNotice | null {
+  return currentNotice
+}
+
 /** 設定と履歴の画面にだけ送る（履歴の文を、ピルや録音用の見えないウィンドウには渡さない） */
 export function sendToHistoryViews(channel: string, payload?: unknown): void {
   for (const win of [settingsWindow, historyWindow]) {

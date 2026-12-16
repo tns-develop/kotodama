@@ -13,7 +13,8 @@ import { closeSession, getCurrentState, isRecording, toggleRecording } from './r
 import { applyKeyHook, registerHotkeys } from './hotkeys'
 import { configureHistory, historyPayload, onHistoryChange } from './history'
 import { pasteHistoryEntry, retranscribeHistoryEntry } from './history-actions'
-import { registerIpcHandlers } from './ipc-handlers'
+import { applyRuntimeConfig, registerIpcHandlers } from './ipc-handlers'
+import { shutdownAgentBridge } from './agent-bridge'
 import { runMacPermissionOnboarding, startPermissionWatcher } from './permissions'
 import { warmUpKeyboard } from './keyboard'
 
@@ -117,8 +118,10 @@ if (!gotTheLock) {
     })
 
     registerIpcHandlers()
-    registerHotkeys(config.hotkey, config.pasteLastHotkey, config.fixHotkey)
+    registerHotkeys(config.hotkey, config.pasteLastHotkey, config.fixHotkey, config.sendHotkey)
     applyKeyHook(config)
+    // クリップボードの戻し（補強 5）・Claude Code の窓口（感動 B）
+    applyRuntimeConfig(config)
     // 起動直後の処理と競合しないよう少し遅らせて、貼り付け用の nut.js を先読みする
     setTimeout(warmUpKeyboard, 2000)
     if (app.isPackaged) {
@@ -137,6 +140,7 @@ if (!gotTheLock) {
   app.on('will-quit', () => {
     globalShortcut.unregisterAll()
     stopKeyHook()
+    shutdownAgentBridge()
     closeSession()
   })
 }

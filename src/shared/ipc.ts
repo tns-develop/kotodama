@@ -2,6 +2,7 @@ import type { DictionaryEntry } from './dictionary'
 import type { HistoryListPayload, RetranscribeResult } from './history'
 import type { LearningSummary } from './learning'
 import type { ProjectFolderStatus } from './project'
+import type { AppProfile, RecentApp } from './profiles'
 import { DEFAULT_HISTORY_MAX } from './history'
 import { DEFAULT_CORRECTION_MODEL, DEFAULT_STT_MODEL, MODEL_CATALOG_REV } from './models'
 
@@ -44,6 +45,16 @@ export const IPC = {
   historyRetranscribe: 'history:retranscribe',
   /** 履歴の画面を開く */
   historyOpen: 'history:open',
+  /** ログイン時に起動するかの OS 側の状態（補強 11） */
+  loginItemGet: 'loginItem:get',
+  /** 録音を始めたときに前面にあったアプリ（アプリ別の設定の候補。補強 9） */
+  recentApps: 'apps:recent',
+  /** Claude Code の窓口の状態と、フックの設定例（感動 B） */
+  agentStatus: 'agent:status',
+  /** フックの設定例をクリップボードに入れる */
+  agentCopySnippet: 'agent:copySnippet',
+  /** 窓口を試す（読み上げとピルを出し、返事は画面に出すだけ） */
+  agentTest: 'agent:test',
   // main -> renderer
   recordingToggle: 'recording:toggle',
   recordingState: 'recording:state',
@@ -58,7 +69,11 @@ export const IPC = {
   /** 履歴が変わった（一覧を送る） */
   historyChanged: 'history:changed',
   /** 録音の外でピルに出す知らせ（文字起こしし直した結果など）。null で消す */
-  overlayNotice: 'overlay:notice'
+  overlayNotice: 'overlay:notice',
+  /** 入力の音量（0〜1。約 10 回/秒。ピルにだけ送る。補強 6） */
+  recordingLevel: 'recording:level',
+  /** 停止後の AI 補正の進み具合。null で消す（補強 6） */
+  recordingProgress: 'recording:progress'
 } as const
 
 export type TranscriptionDelay = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
@@ -160,7 +175,49 @@ export interface AppConfig {
   voiceFix: boolean
   /** 直前の結果を声で直すホットキー（Electron accelerator）。空文字なら未登録（既定） */
   fixHotkey: string
+  /**
+   * ログイン時に起動するか（補強 11）。既定 false。配布ビルドだけ OS に登録する。
+   * 読むときは OS 側の状態を返す（システム設定で外されたら false）
+   */
+  launchAtLogin: boolean
+  /**
+   * 貼り付けたあと、クリップボードを貼る前の中身に戻すか（補強 5）。既定 false（結果を残す）。
+   * 戻せるのは文字・HTML・RTF・画像。戻す前にほかのアプリが書き換えていたら戻さない
+   */
+  restoreClipboard: boolean
+  /**
+   * 短い発話（区切りが 15 文字以下で、カタカナ・英字・数字を含まない）は、停止後に AI 補正を待たずに貼るか（補強 7）。
+   * 既定 true。補正が先に終わっていれば補正後の文を使う
+   */
+  quickShortSegments: boolean
+  /** アプリ別の設定（補強 9。macOS だけ）。当てはまらないアプリはふだんの設定 */
+  appProfiles: AppProfile[]
+  /**
+   * 止めて送信するホットキー（補強 8。Electron accelerator）。空文字なら未登録（既定）。
+   * 録音中なら止めて、貼ったあとに Enter を送る（アプリ別の設定で送信を許したアプリだけ）。待機中なら録音を始める
+   */
+  sendHotkey: string
+  /**
+   * 押している間だけ録音するキー（補強 10。macOS だけ）。空文字なら使わない（既定）。
+   * 0.3 秒以上押し続けたら録音を確定し、離したら止める。押している間にほかのキーを押したら取り消す
+   */
+  holdKey: HoldKey
+  /**
+   * Claude Code の作業が終わったら知らせを受け、声で返事できるようにするか（感動 B の試作）。既定 false。
+   * 127.0.0.1 だけで受ける窓口を開く（合言葉つき）
+   */
+  agentBridge: boolean
+  /** 知らせを読み上げるか（macOS の say）。既定 true */
+  agentSpeak: boolean
+  /** 返事を待つ秒数。AGENT_REPLY_SECONDS のどれか。既定 25 */
+  agentReplySeconds: number
 }
+
+/** 押している間だけ録音するキー。rightOption=右の Option / rightCommand=右の Command */
+export type HoldKey = '' | 'rightOption' | 'rightCommand'
+
+export const AGENT_REPLY_SECONDS = [15, 25, 45] as const
+export const DEFAULT_AGENT_REPLY_SECONDS = 25
 
 export function getDefaultConfig(platform: KotodamaPlatform): AppConfig {
   return {
@@ -188,7 +245,16 @@ export function getDefaultConfig(platform: KotodamaPlatform): AppConfig {
     historyMax: DEFAULT_HISTORY_MAX,
     pasteLastHotkey: '',
     voiceFix: true,
-    fixHotkey: ''
+    fixHotkey: '',
+    launchAtLogin: false,
+    restoreClipboard: false,
+    quickShortSegments: true,
+    appProfiles: [],
+    sendHotkey: '',
+    holdKey: '',
+    agentBridge: false,
+    agentSpeak: true,
+    agentReplySeconds: DEFAULT_AGENT_REPLY_SECONDS
   }
 }
 
@@ -203,15 +269,19 @@ export interface SetConfigResult {
   pasteLastHotkeyOk: boolean
   /** 「直前の結果を声で直す」の登録に成功したか（失敗時は config.fixHotkey は直前の有効値に戻る） */
   fixHotkeyOk: boolean
+  /** 「止めて送信」の登録に成功したか（失敗時は config.sendHotkey は直前の有効値に戻る） */
+  sendHotkeyOk: boolean
+  /** ログイン時の起動を OS に登録できなかったときの理由。登録できた・変えていないなら null */
+  loginItemError: string | null
 }
 
 export type RecordingState = 'idle' | 'connecting' | 'recording' | 'finalizing' | 'error'
 
 /**
  * 録音セッションの用途。dictate=カーソル位置へ挿入 / edit=選択範囲を音声指示で書き換え /
- * fix=直前に貼った文を音声指示で直す（感動 C）
+ * fix=直前に貼った文を音声指示で直す（感動 C）/ reply=Claude Code への返事（貼らずにフックへ返す。感動 B）
  */
-export type RecordingMode = 'dictate' | 'edit' | 'fix'
+export type RecordingMode = 'dictate' | 'edit' | 'fix' | 'reply'
 
 export interface RecordingStatePayload {
   state: RecordingState
@@ -219,12 +289,50 @@ export interface RecordingStatePayload {
   mode?: RecordingMode
   /** 編集モード時、書き換え対象の選択テキスト先頭（直すモードでは直す文の先頭。オーバーレイ表示用） */
   selectionPreview?: string
+  /** 当てはめたアプリ別の設定の名前（補強 9） */
+  profile?: string
+  /** 返事の相手（reply のとき。例: Claude Code（kotodama）） */
+  replyTo?: string
+  /** 止めたら送信する（補強 8。finalizing のとき） */
+  send?: boolean
 }
 
 /** 録音の外でピルに出す知らせ */
 export interface OverlayNotice {
   text: string
   tone: 'info' | 'ok' | 'error'
+  /** 見出し（Claude Code の知らせでは「Claude Code（プロジェクト名）」） */
+  title?: string
+  /** 返事を待つ締切（エポック ms）。あれば残り秒数を出す */
+  expiresAt?: number
+  /** 下に小さく出す操作の案内 */
+  hint?: string
+}
+
+/** 停止後の AI 補正の進み具合（補強 6） */
+export interface CorrectionProgress {
+  done: number
+  total: number
+}
+
+/** ログイン時に起動するかの OS 側の状態（補強 11） */
+export interface LoginItemState {
+  /** 登録できるか（配布ビルドの macOS・Windows だけ） */
+  supported: boolean
+  enabled: boolean
+  /** macOS のシステム設定で許可を待っている */
+  needsApproval: boolean
+}
+
+/** Claude Code の窓口の状態（感動 B） */
+export interface AgentBridgeStatus {
+  enabled: boolean
+  running: boolean
+  port: number | null
+  /** 開けなかった理由 */
+  error: string | null
+  /** ~/.claude/settings.json に入れるフックの設定例（合言葉を含む）。窓口が動いていなければ null */
+  snippet: string | null
 }
 
 export interface ToggleRecordingPayload {
@@ -265,6 +373,10 @@ export interface KotodamaApi {
   onNotice(cb: (notice: OverlayNotice | null) => void): Unsubscribe
   /** 履歴が変わった */
   onHistory(cb: (payload: HistoryListPayload) => void): Unsubscribe
+  /** 入力の音量（0〜1） */
+  onLevel(cb: (level: number) => void): Unsubscribe
+  /** 停止後の AI 補正の進み具合。null で消す */
+  onProgress(cb: (progress: CorrectionProgress | null) => void): Unsubscribe
   sendPcm(buf: ArrayBuffer): void
   sendAudioEnd(): void
   reportAudioError(message: string): void
@@ -296,4 +408,11 @@ export interface KotodamaApi {
   copyHistory(id: string, which: 'text' | 'raw'): Promise<boolean>
   retranscribeHistory(id: string): Promise<RetranscribeResult>
   openHistory(): void
+  getLoginItem(): Promise<LoginItemState>
+  /** 録音を始めたときに前面にあったアプリ（新しい順） */
+  getRecentApps(): Promise<RecentApp[]>
+  getAgentStatus(): Promise<AgentBridgeStatus>
+  /** フックの設定例をクリップボードに入れる。入れたら true */
+  copyAgentSnippet(): Promise<boolean>
+  testAgentBridge(): Promise<void>
 }

@@ -110,7 +110,7 @@ export async function retranscribeHistoryEntry(id: string, from: 'tray' | 'windo
     }
     let text = applyRuleDictionary(result.text, config.dictionary)
     // 音声編集・直すモードの指示は、元の文を残していないので書き換えには使えない。指示の文だけを残す
-    if (entry.mode === 'dictate' && config.llmCorrection) {
+    if ((entry.mode === 'dictate' || entry.mode === 'reply') && config.llmCorrection) {
       const corrected = await correctSegment(text, '', config, apiKey, new AbortController().signal, config.dictionary)
       if (corrected) text = corrected.content
     }
@@ -123,7 +123,9 @@ export async function retranscribeHistoryEntry(id: string, from: 'tray' | 'windo
           ? '音声編集の指示です（編集はしていません）'
           : entry.mode === 'fix'
             ? '直す指示です（直してはいません）'
-            : null,
+            : entry.mode === 'reply'
+              ? 'Claude Code への返事です（返してはいません）'
+              : null,
       hasAudio: false,
       audioSec: null
     })

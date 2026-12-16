@@ -7,6 +7,11 @@
  * - macOS の待機中、Control 1 回（ほかのキーを挟まない）で「直す」を始める。2 回目を待つので、0.4 秒遅れて呼ぶ
  * - キーとクリックが押されたことを知らせる（修飾キーだけの押下は知らせない）。何のキーかは呼び出し側が照らし合わせに使うだけで、記録しない
  *
+ * さらに:
+ * - 止めるときに Shift を押していたかを知らせる（止めて送信。補強 8）
+ * - 長押し録音（補強 10。macOS だけ）: 決めたキー（右の Option か右の Command）を押したら press、
+ *   0.3 秒押し続けたら confirm、それより前に離した・ほかのキーを押したら cancel、確定後に離したら release を呼ぶ
+ *
  * Electron の globalShortcut は単独修飾キーを登録できないため、ネイティブの
  * グローバルキーフック(uiohook-napi)で代替する。macOS ではアクセシビリティ権限が必要。
  * ネイティブモジュールのロード/起動失敗でアプリ全体を巻き込まないよう、全て try/catch でガードする。
@@ -17,6 +22,8 @@ import { systemPreferences } from 'electron'
 import type { KeyStroke } from './key-match'
 
 const DOUBLE_TAP_WINDOW_MS = 400
+/** 長押しと見なすまでの時間（補強 10） */
+export const HOLD_CONFIRM_MS = 300
 const IS_WIN = process.platform === 'win32'
 
 // uiohook-napi のキーコード
@@ -24,8 +31,28 @@ const ALT_KEYCODES = new Set([56, 3640])
 const CTRL_KEYCODES = new Set([29, 3613])
 /** 修飾キー（Shift・Control・Option/Alt・Command/Windows）。これだけの押下は「ほかの操作」として知らせない */
 const MODIFIER_KEYCODES = new Set([29, 3613, 56, 3640, 42, 54, 3675, 3676])
+const SHIFT_KEYCODES = new Set([42, 54])
+/** 長押しのキーのキーコード（uiohook の表が読めないときに使う） */
+const HOLD_KEYCODES: Record<HoldKeyName, number> = { rightOption: 3640, rightCommand: 3676 }
+const HOLD_KEY_TABLE_NAMES: Record<HoldKeyName, string> = { rightOption: 'AltRight', rightCommand: 'MetaRight' }
 
 export type CtrlKeyMode = 'idle' | 'stop'
+
+/** Control の操作のときの様子。shift=止めるときに Shift を押していた */
+export interface CtrlTriggerInfo {
+  shift: boolean
+}
+
+export type HoldKeyName = 'rightOption' | 'rightCommand'
+
+/** 長押しの知らせを受ける相手 */
+export interface HoldHandler {
+  press: () => void
+  confirm: () => void
+  cancel: () => void
+  /** shift=離すときに Shift を押していた（止めて送信） */
+  release: (info: CtrlTriggerInfo) => void
+}
 
 /** 押されたキー（修飾キーの状態つき）か、マウスのボタン */
 export type InputActivity = ({ kind: 'key' } & KeyStroke) | { kind: 'mouse' }
@@ -55,7 +82,15 @@ let uiohookStartFailed = false
 let mode: CtrlKeyMode = 'idle'
 let lastTapAt = 0
 /** Control の操作で呼ぶもの。null なら Control の操作は使わない（設定で OFF） */
-let trigger: (() => void) | null = null
+let trigger: ((info: CtrlTriggerInfo) => void) | null = null
+let shiftHeld = false
+// 長押し（補強 10）
+let holdKey: HoldKeyName | null = null
+let holdHandler: HoldHandler | null = null
+let holdDown = false
+let holdConfirmed = false
+let holdCancelled = false
+let holdTimer: ReturnType<typeof setTimeout> | null = null
 let singleTap: SingleTapHandler | null = null
 let singleTapTimer: ReturnType<typeof setTimeout> | null = null
 let activityListener: ((activity: InputActivity) => void) | null = null
@@ -85,8 +120,68 @@ function loadHook(): Uiohook | null {
   }
 }
 
-function fireTrigger(): void {
-  trigger?.()
+function fireTrigger(e: HookKeyEvent): void {
+  trigger?.({ shift: !!e.shiftKey || shiftHeld })
+}
+
+function holdKeycode(): number | null {
+  if (!holdKey) return null
+  return hookKeys?.[HOLD_KEY_TABLE_NAMES[holdKey]] ?? HOLD_KEYCODES[holdKey]
+}
+
+function clearHoldTimer(): void {
+  if (holdTimer) {
+    clearTimeout(holdTimer)
+    holdTimer = null
+  }
+}
+
+function resetHoldState(): void {
+  clearHoldTimer()
+  holdDown = false
+  holdConfirmed = false
+  holdCancelled = false
+}
+
+/** 長押しのキー・ほかのキーの押下。長押しのキーなら true（ほかの処理には回さない） */
+function onHoldKeydown(e: HookKeyEvent): boolean {
+  if (!holdHandler) return false
+  const code = holdKeycode()
+  if (code !== null && e.keycode === code) {
+    // 押しっぱなしのキーリピートは数えない
+    if (holdDown) return true
+    holdDown = true
+    holdConfirmed = false
+    holdCancelled = false
+    const handler = holdHandler
+    handler.press()
+    holdTimer = setTimeout(() => {
+      holdTimer = null
+      if (!holdDown || holdCancelled) return
+      holdConfirmed = true
+      handler.confirm()
+    }, HOLD_CONFIRM_MS)
+    return true
+  }
+  // 確定前にほかのキー（Option+文字・Command+C など）を押した。ショートカットなので録音しない
+  if (holdDown && !holdConfirmed && !holdCancelled) {
+    holdCancelled = true
+    clearHoldTimer()
+    holdHandler.cancel()
+  }
+  return false
+}
+
+function onHoldKeyup(e: HookKeyEvent): boolean {
+  const code = holdKeycode()
+  if (!holdHandler || code === null || e.keycode !== code || !holdDown) return false
+  const handler = holdHandler
+  const confirmed = holdConfirmed
+  const cancelled = holdCancelled
+  resetHoldState()
+  if (confirmed) handler.release({ shift: !!e.shiftKey || shiftHeld })
+  else if (!cancelled) handler.cancel()
+  return true
 }
 
 function clearSingleTap(): void {
@@ -125,13 +220,18 @@ function onWinKeyup(e: HookKeyEvent): void {
   if (CTRL_KEYCODES.has(e.keycode)) ctrlDown = false
   if (!altDown && !ctrlDown && chordEngaged) {
     chordEngaged = false
-    fireTrigger()
+    fireTrigger(e)
   } else if (!altDown && !ctrlDown) {
     chordEngaged = false
   }
 }
 
 function onKeydown(e: HookKeyEvent): void {
+  if (SHIFT_KEYCODES.has(e.keycode)) shiftHeld = true
+  if (onHoldKeydown(e)) {
+    notifyKey(e)
+    return
+  }
   if (IS_WIN) {
     onWinKeydown(e)
   } else if (CTRL_KEYCODES.has(e.keycode)) {
@@ -150,14 +250,14 @@ function onMacKeyup(e: HookKeyEvent): void {
   otherKeyWhileCtrl = false
   if (!trigger) return
   if (mode === 'stop') {
-    fireTrigger()
+    fireTrigger(e)
     return
   }
   const now = Date.now()
   if (now - lastTapAt < DOUBLE_TAP_WINDOW_MS) {
     lastTapAt = 0
     clearSingleTap()
-    fireTrigger()
+    fireTrigger(e)
     return
   }
   lastTapAt = now
@@ -174,6 +274,8 @@ function onMacKeyup(e: HookKeyEvent): void {
 }
 
 function onKeyup(e: HookKeyEvent): void {
+  if (SHIFT_KEYCODES.has(e.keycode)) shiftHeld = false
+  if (onHoldKeyup(e)) return
   if (IS_WIN) {
     if (trigger) onWinKeyup(e)
     else resetWinChordState()
@@ -202,6 +304,20 @@ function resetTapState(): void {
   ctrlHeld = false
   otherKeyWhileCtrl = false
   if (IS_WIN) resetWinChordState()
+}
+
+/** フックを止めたとき。押していた長押しのキーは、離したものとして取り消す */
+function abandonHold(): void {
+  const handler = holdHandler
+  const wasDown = holdDown
+  const confirmed = holdConfirmed
+  const cancelled = holdCancelled
+  resetHoldState()
+  shiftHeld = false
+  if (handler && wasDown) {
+    if (confirmed) handler.release({ shift: false })
+    else if (!cancelled) handler.cancel()
+  }
 }
 
 /** フックを動かす。多重起動は無視 */
@@ -240,11 +356,12 @@ function stopHook(): void {
   running = false
   mode = 'idle'
   resetTapState()
+  abandonHold()
 }
 
 /** 要るものがあればフックを動かし、なければ止める */
 function syncHook(): void {
-  if (trigger || activityListener) startHook()
+  if (trigger || activityListener || holdHandler) startHook()
   else stopHook()
 }
 
@@ -252,6 +369,15 @@ function syncHook(): void {
 export function setCtrlKeyMode(next: CtrlKeyMode): void {
   mode = next
   resetTapState()
+}
+
+/** 長押し録音のキーと、知らせを受ける相手を決める（macOS だけ。null で使わない） */
+export function setHoldKey(key: HoldKeyName | null, handler: HoldHandler | null): void {
+  const next = process.platform === 'darwin' && key && handler ? key : null
+  if (next !== holdKey) abandonHold()
+  holdKey = next
+  holdHandler = next ? handler : null
+  syncHook()
 }
 
 /** uiohook が稼働中か（Control の操作・キーの知らせのどちらのためでも）。 */
@@ -270,7 +396,7 @@ export function wasUiohookStartFailed(): boolean {
 }
 
 /** Control の操作（ダブルタップ・録音中の 1 回）を使い始める。フックが止まっていれば動かす */
-export function startDoubleCtrl(cb: () => void): void {
+export function startDoubleCtrl(cb: (info: CtrlTriggerInfo) => void): void {
   trigger = cb
   syncHook()
 }
@@ -311,4 +437,6 @@ export function stopKeyHook(): void {
   singleTap = null
   activityListener = null
   stopHook()
+  holdKey = null
+  holdHandler = null
 }

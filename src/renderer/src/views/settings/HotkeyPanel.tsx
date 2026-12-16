@@ -1,7 +1,14 @@
 import { useEffect, useState } from 'react'
+import type { HoldKey } from '@shared/ipc'
 import { eventToAccelerator } from '../../lib/accelerator'
-import { SettingGroup, SettingRow, SwitchRow } from './controls'
+import { SelectRow, SettingGroup, SettingRow, SwitchRow } from './controls'
 import type { ConfigPanelProps } from './types'
+
+const HOLD_KEY_OPTIONS: ReadonlyArray<{ value: HoldKey; label: string }> = [
+  { value: '', label: '使わない' },
+  { value: 'rightOption', label: '右の Option' },
+  { value: 'rightCommand', label: '右の Command' }
+]
 
 /**
  * ホットキーの入力欄と「キーを録音」。カテゴリを切り替えるとパネルごと外れるので、キー録音も一緒に止まる
@@ -81,6 +88,7 @@ function HotkeyField({
 
 export function HotkeyPanel({ config, update }: ConfigPanelProps) {
   const isWin = window.api.platform === 'win32'
+  const isMac = window.api.platform === 'darwin'
 
   return (
     <>
@@ -107,6 +115,36 @@ export function HotkeyPanel({ config, update }: ConfigPanelProps) {
           onChange={(v) => update('doubleControl', v)}
         />
       </SettingGroup>
+
+      {isMac && (
+        <SettingGroup
+          title="押している間だけ録音する"
+          note="押してから 0.3 秒たつとピルが出て、離すと止まります。それより短く押した・押している間にほかのキーを押した（Option+文字など）ときは、何もしません。選択範囲の書き換えには使えません。"
+        >
+          <SelectRow
+            label="長押しのキー"
+            value={config.holdKey}
+            options={HOLD_KEY_OPTIONS}
+            onChange={(v) => update('holdKey', v)}
+          />
+        </SettingGroup>
+      )}
+
+      {/* 送ってよいアプリは「アプリ別」で決める。前面のアプリが分かるのは macOS だけ */}
+      {isMac && (
+        <SettingGroup
+          title="止めて送信"
+          note="送信（Enter）するのは、「アプリ別」で「止めて送信を許す」を ON にしたアプリだけです。ほかのアプリでは貼るだけにします。聞き取れなかった部分があるときも送りません。"
+        >
+          <HotkeyField
+            label="ホットキー（任意）"
+            description="録音中に押すと止めて、貼ったあとに Enter を送ります。待機中なら録音を始めます。Control 1 回で止めるとき・長押しのキーを離すときに Shift を押していても送ります。"
+            value={config.sendHotkey}
+            placeholder="例: CommandOrControl+Alt+Enter"
+            onChange={(v) => update('sendHotkey', v)}
+          />
+        </SettingGroup>
+      )}
 
       <SettingGroup title="最後の結果をもう一度貼る">
         <HotkeyField

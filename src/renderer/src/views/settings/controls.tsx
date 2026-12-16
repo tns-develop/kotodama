@@ -69,21 +69,24 @@ export function SwitchRow({
   label,
   description,
   checked,
+  disabled = false,
   onChange
 }: {
   label: ReactNode
   description?: ReactNode
   checked: boolean
+  disabled?: boolean
   onChange: (checked: boolean) => void
 }) {
   return (
-    <label className="setting-row setting-row--switch">
+    <label className={`setting-row setting-row--switch${disabled ? ' setting-row--disabled' : ''}`}>
       <span className="setting-label">{label}</span>
       <input
         type="checkbox"
         role="switch"
         className="switch"
         checked={checked}
+        disabled={disabled}
         onChange={(e) => onChange(e.target.checked)}
       />
       {description && <small className="setting-desc">{description}</small>}
@@ -158,6 +161,20 @@ const ICON_PATHS = {
     <>
       <rect x="1.75" y="4" width="12.5" height="8" rx="1.75" />
       <path d="M4.5 6.75h.01M6.85 6.75h.01M9.15 6.75h.01M11.5 6.75h.01M5.5 9.5h5" />
+    </>
+  ),
+  apps: (
+    <>
+      <rect x="2" y="2" width="5" height="5" rx="1.25" />
+      <rect x="9" y="2" width="5" height="5" rx="1.25" />
+      <rect x="2" y="9" width="5" height="5" rx="1.25" />
+      <path d="M11.5 9v5M9 11.5h5" />
+    </>
+  ),
+  agent: (
+    <>
+      <path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2Z" />
+      <path d="M5.5 7h.01M8 7h.01M10.5 7h.01" />
     </>
   ),
   permissions: (

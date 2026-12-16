@@ -10,8 +10,17 @@
  *
  * 貼ったあとも、声で直せる（感動 C の試作）: 貼った文を voice-fix.ts に覚えさせ、
  * 直すモード（startFixRecording）では選択の代わりにその文を音声指示で直し、取り消してから貼り直す
+ *
+ * そのほか:
+ * - アプリ別の設定（補強 9）: 前面のアプリで、整える強さ・言語・補正に足す指示をこのセッションだけ変える
+ * - 止めて送信（補強 8）: Shift を押しながら止める・「止めて送信」のホットキーで止めると、貼ったあと Enter を送る。
+ *   送るのは、アプリ別の設定で送信を許したアプリが、貼るときも前面にあるときだけ
+ * - 長押し録音（補強 10）: キーを押した時点で裏で録音を始め、0.3 秒押し続けたらピルを出して確定する。
+ *   それより前に離した・ほかのキーを押したら、何も残さずにやめる
+ * - Claude Code への返事（感動 B）: 返事を待っている知らせがあるときに始めた録音は、貼らずにフックへ返す
+ * - ピル（補強 6）: 音量のメーター（ピルにだけ送る）と、停止後の補正の進み具合
  */
-import { globalShortcut } from 'electron'
+import { clipboard, globalShortcut } from 'electron'
 import { basename } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import {
@@ -28,7 +37,20 @@ import type { DictionaryEntry } from '@shared/dictionary'
 import { sttKeywords } from '@shared/models'
 import { loadApiKey, loadConfig } from './store'
 import { createSttAdapter, SttSession } from './realtime'
-import { pasteOrCopy } from './text-injector'
+import { copyText, pasteOrCopy } from './text-injector'
+import { flushClipboardRestore, restoreClipboardSnapshot, type ClipboardSnapshot } from './clipboard-snapshot'
+import { LevelMeter } from './audio-level'
+import { applyProfile, noteFrontApp, resolveProfile } from './app-profiles'
+import type { AppProfile } from '@shared/profiles'
+import { pressEnter } from './keyboard'
+import {
+  claimReply,
+  deliverReply,
+  onOverlayFree,
+  releaseReply,
+  stopSpeaking,
+  type ReplyClaim
+} from './agent-bridge'
 import { TranscriptPipeline } from './transcript-pipeline'
 import { LatencyTrace, type SessionOutcome } from './latency'
 import { preconnectChat } from './chat'
@@ -52,8 +74,10 @@ import {
   isOverlayNoticeShowing,
   openLongRecordingDialog,
   openSettingsWindow,
+  sendToOverlay,
   sendToggle,
-  showOverlay
+  showOverlay,
+  showOverlayNotice
 } from './windows'
 import { updateTray } from './tray'
 
@@ -84,6 +108,16 @@ let clipWatcher: ClipboardWatcher | null = null
 let sessionAudio: AudioKeeper | null = null
 /** このセッションを履歴に残すときの情報 */
 let sessionRecord: SessionRecord | null = null
+/** ピルに出す音量（補強 6）。聞き取り中だけ送る */
+let levelMeter: LevelMeter | null = null
+/**
+ * 長押しで始めて、まだ確定していない（0.3 秒たっていない）間は true。ピル・状態・トレイを出さずに裏で録音する（補強 10）
+ */
+let holdHidden = false
+/** 長押しの確定を待つ間に、マイクが動き出した。確定したら「聞き取り中」にする */
+let deferredEnter: (() => void) | null = null
+/** 長押しで始めたセッションの印。キーを離した・取り消したときに、同じセッションかを確かめる */
+let sessionHold: HoldPress | null = null
 
 interface SessionRecord {
   /** 録音を始めた時刻（エポック ms） */
@@ -91,6 +125,22 @@ interface SessionRecord {
   mode: RecordingMode
   /** 録音を始めたときに前面にあったアプリ */
   app: Promise<FrontApp | null>
+  /** 当てはめたアプリ別の設定（補強 9） */
+  profile: AppProfile | null
+  /** 返事の相手（reply のとき。感動 B） */
+  reply: ReplyClaim | null
+  /** 選択を調べる前のクリップボード（音声編集のとき。貼ったあとに戻す設定で使う） */
+  clipboardBefore: ClipboardSnapshot | null
+  /** 止めたら送信する（補強 8） */
+  send: boolean
+}
+
+/** 長押しの 1 回分（キーを押してから離すまで） */
+interface HoldPress {
+  cancelled: boolean
+  confirmed: boolean
+  /** 始められなかった理由（API キーがない・マイクの許可がない）。確定したときに出す（Option+文字のたびに出さない） */
+  failure: string | null
 }
 
 /** 24kHz / 16bit / mono の 1 秒あたりのバイト数 */
@@ -146,6 +196,7 @@ export function appendAudio(chunk: ArrayBuffer): void {
   appendedBytes += chunk.byteLength
   sessionAudio?.push(chunk)
   sttSession.appendAudio(chunk)
+  if (currentState === 'recording' && !holdHidden) levelMeter?.push(chunk)
   if (firstPcmHandler) {
     const handler = firstPcmHandler
     firstPcmHandler = null
@@ -164,16 +215,22 @@ function buildSelectionPreview(): string | undefined {
 }
 
 function buildStatePayload(state: RecordingState, message?: string): RecordingStatePayload {
+  const record = sessionRecord
   return {
     state,
     message,
     mode: sessionMode,
-    selectionPreview: buildSelectionPreview()
+    selectionPreview: buildSelectionPreview(),
+    profile: record?.profile?.name,
+    replyTo: record?.reply?.label,
+    send: record?.send || undefined
   }
 }
 
 function setState(state: RecordingState, message?: string): void {
   currentState = state
+  // 長押しの確定前は、ピル・効果音（worker）・トレイに出さない。確定したら今の状態を送る
+  if (holdHidden) return
   broadcast(IPC.recordingState, buildStatePayload(state, message))
   updateTray(currentState, recording)
 }
@@ -285,6 +342,8 @@ export function handleLongRecordingResponse(action: LongRecordingAction): void {
  * outcome は計測ログに残す結果（貼ったセッションは finishSession が書き済みなので、ここでは書かれない）
  */
 function teardownSession(finalState: RecordingState, message: string | undefined, outcome: SessionOutcome): void {
+  /** 長押しの確定前に終わった。ピルを出していないので、隠さない（ほかの知らせを出しているかもしれない） */
+  const wasHidden = holdHidden
   if (trace && outcome !== 'ok') {
     // どの段階で終わったか（接続中・録音中・確定処理中）
     trace.setMeta({ stage: currentState })
@@ -307,7 +366,21 @@ function teardownSession(finalState: RecordingState, message: string | undefined
   pipeline = null
   trace = null
   sessionAudio = null
+  // 返事を渡さずに終わった（Esc・聞き取れなかった）なら、Claude Code の知らせはまた返事を待つ（渡した後なら何もしない）
+  const reply = sessionRecord?.reply ?? null
+  if (reply) releaseReply(reply)
+  // 音声編集を書き換えずに終えた（Esc・聞き取れなかった・エラー）なら、選択を調べる前のクリップボードに戻す（補強 5）。
+  // クリップボードに選択の文が入ったままのときだけ（直した文を入れたときは残す）
+  const before = sessionRecord?.clipboardBefore ?? null
+  if (before && outcome !== 'ok' && outcome !== 'copied' && editOriginalText && clipboard.readText() === editOriginalText) {
+    restoreClipboardSnapshot(before)
+  }
   sessionRecord = null
+  levelMeter = null
+  // 長押しの確定前に終わったセッションは、ピルを出していないので状態も出さない（idle は送る。worker がマイクを止める）
+  holdHidden = false
+  deferredEnter = null
+  sessionHold = null
   recording = false
   sttSession?.close()
   sttSession = null
@@ -319,9 +392,11 @@ function teardownSession(finalState: RecordingState, message: string | undefined
     console.error('[kotodama] session error:', message ?? '(詳細不明)')
     // 知らせ（文字起こしし直しの結果など）を出していたら、それが消すまで隠さない
     setTimeout(() => currentState === 'error' && !isOverlayNoticeShowing() && hideOverlay(), 6000)
-  } else {
+  } else if (!wasHidden) {
     hideOverlay()
   }
+  // 返事を待っている Claude Code の知らせがあれば、ピルに出し直す（エラーはその後）
+  onOverlayFree(finalState === 'error' ? 6100 : 0)
   setCtrlKeyMode('idle')
   // 次のセッションへ持ち越さないようクリアする（上の setState より後なので、
   // このセッションの最終状態は編集モードのまま renderer へ届く）
@@ -376,8 +451,9 @@ function failSession(message: string): void {
   let rescued = ''
   if (active && record) {
     const raw = active.rawText()
-    // 音声編集・直すモードの指示は、途中までだと書き換えに使えない。指示と音声だけ残す（貼れる文にはしない）
-    const text = record.mode === 'dictate' ? active.currentText() : ''
+    // 音声編集・直すモードの指示は、途中までだと書き換えに使えない。指示と音声だけ残す（貼れる文にはしない）。
+    // Claude Code への返事は返さない（途中までの文は、自分の言葉なので貼れる文として残す）
+    const text = record.mode === 'dictate' || record.mode === 'reply' ? active.currentText() : ''
     const pcm = sessionAudio?.take() ?? null
     if (text || raw || pcm) {
       saveHistory(record, { raw, text, outcome: text ? 'partial' : 'failed', note: message }, pcm)
@@ -392,8 +468,11 @@ function failSession(message: string): void {
   teardownSession('error', `${message}${rescued}`, 'error')
 }
 
-/** fixOriginal を渡すと直すモード（選択は調べず、その文を音声指示で直す。感動 C） */
-async function startRecording(fixOriginal: string | null = null): Promise<void> {
+/**
+ * 録音を始める。fixOriginal を渡すと直すモード（選択は調べず、その文を音声指示で直す。感動 C）。
+ * hold を渡すと長押しの録音（補強 10）: 選択は調べず、確定する（revealHold）までピルを出さない
+ */
+async function startRecording(fixOriginal: string | null = null, hold: HoldPress | null = null): Promise<void> {
   // 選択検出の待ち時間中は recording が false のままなので、多重起動をここで弾く。
   // finalizing 中に始めると、前のセッションの後始末が新しいセッションを止めてしまう
   if (recording || starting || currentState === 'finalizing') return
@@ -401,11 +480,17 @@ async function startRecording(fixOriginal: string | null = null): Promise<void> 
   // 開始の各段階（選択検出・マイク起動・接続）にかかった時間を計測ログに残す
   const startupAt = performance.now()
   const sinceStart = (): number => Math.round(performance.now() - startupAt)
+  // 前の貼り付けのあと、クリップボードを戻すのを待っていたら先に戻す（録音中のコピーの見張りが、戻した中身を拾わないように）
+  flushClipboardRestore()
 
   const apiKey = loadApiKey()
   if (!apiKey) {
     starting = false
     console.error('[kotodama] session error: APIキーが未設定です')
+    if (hold && !hold.confirmed) {
+      hold.failure = 'APIキーが未設定です'
+      return
+    }
     setState('error', 'APIキーが未設定です')
     openSettingsWindow()
     return
@@ -415,65 +500,101 @@ async function startRecording(fixOriginal: string | null = null): Promise<void> 
   if (!micGranted) {
     starting = false
     console.error('[kotodama] session error: マイク権限がありません')
+    if (hold && !hold.confirmed) {
+      hold.failure = 'マイク権限がありません'
+      return
+    }
     setState('error', 'マイク権限がありません')
+    return
+  }
+  // 長押しを、許可の確認を待っている間に離した・取り消した
+  if (hold?.cancelled) {
+    starting = false
     return
   }
   // 未許可でも録音は続ける。案内は配布ビルドのウィザードに任せる
   void runMacPermissionOnboarding()
 
   const config = loadConfig()
-  // 前面のアプリ。履歴に出す名前（補強 4）と、プロジェクト選び（感動 D）に使う。開始を待たせないよう並行して調べる
+  // 前面のアプリ。履歴に出す名前（補強 4）・プロジェクト選び（感動 D）・アプリ別の設定（補強 9）に使う。開始を待たせないよう並行して調べる
   const frontApp = getFrontApp().catch(() => null)
+  void frontApp.then(noteFrontApp)
+  // 返事を待っている Claude Code の知らせがあれば、この録音は返事にする（感動 B）。直すモードは直すほうを優先する
+  const reply = fixOriginal ? null : claimReply()
   // 前面のエディタで開いているプロジェクトのファイル名を AI 補正に渡す（感動 D）。
   // 選択の検出（Cmd+C）より前に始め、前面のアプリとウィンドウが変わらないうちに読む
   const projectLookup =
-    !fixOriginal && config.llmCorrection && config.projectFolders.length
+    !fixOriginal && !reply && config.llmCorrection && config.projectFolders.length
       ? lookUpProject(config.projectFolders, frontApp)
       : null
+  let clipboardBefore: ClipboardSnapshot | null = null
   if (fixOriginal) {
     editOriginalText = fixOriginal
     console.log(`[kotodama] voice fix mode: ${fixOriginal.length} chars to fix`)
+  } else if (reply || hold) {
+    // 返事は貼らないので、選択は使わない。長押しは、押しているキー（Option など）が Cmd+C に混ざらないよう調べない
+    editOriginalText = null
+    if (reply) console.log('[kotodama] reply mode: the result goes to the waiting Claude Code hook')
   } else {
-    // 前に貼った文は、この録音の後にはもう取り消しで置き換えない（感動 C）
-    markFixStale('new-recording')
     // 選択テキストがあれば音声編集モードに入る。await を含むため recording=true より前に
     // 済ませる（recording=true から adapter.connect までは同期で通す必要がある）
-    editOriginalText = config.voiceEditEnabled ? await captureSelectionIfAny() : null
+    const captured = config.voiceEditEnabled ? await captureSelectionIfAny() : null
+    editOriginalText = captured?.text ?? null
+    clipboardBefore = captured?.before ?? null
     if (editOriginalText) {
       console.log(`[kotodama] voice edit mode: ${editOriginalText.length} chars selected`)
     }
   }
-  sessionMode = fixOriginal ? 'fix' : editOriginalText ? 'edit' : 'dictate'
+  // アプリ別の設定（補強 9）。返事・直すモードには当てはめない（相手は前面のアプリではない）
+  const profile =
+    fixOriginal || reply || process.platform !== 'darwin' ? null : await resolveProfile(config.appProfiles, frontApp)
+  if (profile) console.log(`[kotodama] app profile: ${profile.name}`)
+  const sessionConfig = applyProfile(config, profile)
+  sessionMode = fixOriginal ? 'fix' : reply ? 'reply' : editOriginalText ? 'edit' : 'dictate'
+  if (hold?.cancelled) {
+    // 前面のアプリを待つ間に、長押しを離した・取り消した
+    starting = false
+    editOriginalText = null
+    sessionMode = 'dictate'
+    if (reply) releaseReply(reply)
+    return
+  }
 
   starting = false
   recording = true
   setCtrlKeyMode('stop')
   appendedBytes = 0
-  // 前の録音のあとに出していた知らせ（文字起こしし直しの結果など）は、録音の表示に置き換える
-  clearOverlayNotice(false)
-  const record: SessionRecord = { at: Date.now(), mode: sessionMode, app: frontApp }
+  const record: SessionRecord = {
+    at: Date.now(),
+    mode: sessionMode,
+    app: frontApp,
+    profile,
+    reply,
+    clipboardBefore,
+    send: false
+  }
   const audio = new AudioKeeper()
   sessionRecord = record
   sessionAudio = audio
-  // Escape で中断できるようにする（best-effort）
-  globalShortcut.register('Escape', () => cancelRecording())
-  setEscapeOwned(true)
+  sessionHold = hold
+  // 長押しの確定前は、ピル・状態を出さない（revealHold で出す）
+  holdHidden = !!hold && !hold.confirmed
   setState('connecting')
-  showOverlay()
+  if (!holdHidden) revealSession()
 
   // このセッションの用語辞書。文字起こしのヒント・置換・補正・音声編集に同じものを渡す。
   // 語の入口が増えたら（プロジェクトの語・学習した語）、ここで足す
-  const dictionary: readonly DictionaryEntry[] = config.dictionary
-  const keywordCount = sttKeywords(config.model, dictionary).length
+  const dictionary: readonly DictionaryEntry[] = sessionConfig.dictionary
+  const keywordCount = sttKeywords(sessionConfig.model, dictionary).length
   console.log(
-    `[kotodama] connecting: model=${config.model}, lang=${config.language || 'auto'}, delay=${config.delay}, keywords=${keywordCount}`
+    `[kotodama] connecting: model=${sessionConfig.model}, lang=${sessionConfig.language || 'auto'}, delay=${sessionConfig.delay}, keywords=${keywordCount}`
   )
 
   // teardown で editOriginalText がクリアされても書き換えを完了できるよう、
   // config/apiKey と同様にこのセッションの値をローカルへ固定する
   const editOriginal = editOriginalText
   // ディクテーションの補正は区間ごとに録音中から進める。音声編集は指示文全体が要るので停止後
-  const correct = !editOriginal && config.llmCorrection
+  const correct = !editOriginal && sessionConfig.llmCorrection
   const usesLlm = correct || !!editOriginal
 
   const sessionTrace = new LatencyTrace()
@@ -482,15 +603,18 @@ async function startRecording(fixOriginal: string | null = null): Promise<void> 
     mode: sessionMode,
     // 音声編集モードに入った理由の確認用（選択したつもりがないのに edit になっていないか）
     editChars: editOriginal ? editOriginal.length : undefined,
-    stt: config.model,
-    delay: config.delay,
-    model: usesLlm ? config.correctionModel : undefined,
-    priority: usesLlm ? config.llmPriority : undefined,
-    wait: correct ? config.correctionWait : undefined,
-    level: correct ? config.correctionLevel : undefined,
+    stt: sessionConfig.model,
+    delay: sessionConfig.delay,
+    model: usesLlm ? sessionConfig.correctionModel : undefined,
+    priority: usesLlm ? sessionConfig.llmPriority : undefined,
+    wait: correct ? sessionConfig.correctionWait : undefined,
+    level: correct ? sessionConfig.correctionLevel : undefined,
     // 辞書の語数が待ち時間や誤認識に効いていないかを見るため
     keywords: keywordCount,
-    dictTerms: usesLlm ? dictionary.length : undefined
+    dictTerms: usesLlm ? dictionary.length : undefined,
+    // アプリ別の設定を当てはめたか・長押しで始めたか（アプリの名前は残さない）
+    profile: profile ? true : undefined,
+    trigger: hold ? 'hold' : undefined
   })
   // 音声編集には渡さない（04 の案どおり、表記補正だけ）
   const sessionProject: Promise<ProjectFilesPrompt | null> | null =
@@ -503,23 +627,28 @@ async function startRecording(fixOriginal: string | null = null): Promise<void> 
             project: resolution?.how ?? 'timeout',
             projectFiles: resolution?.project?.files.length ?? 0
           })
-          return resolution?.project ? { ...resolution.project, mention: config.projectFileMentions } : null
+          return resolution?.project ? { ...resolution.project, mention: sessionConfig.projectFileMentions } : null
         })
       : null
   const sessionPipeline = new TranscriptPipeline({
-    config,
+    config: sessionConfig,
     apiKey,
     correct,
     dictionary,
     project: sessionProject ?? undefined,
     trace: sessionTrace,
-    onDisplayText: (text) => broadcast(IPC.transcriptText, text)
+    onDisplayText: (text) => broadcast(IPC.transcriptText, text),
+    // 停止後の「補正中 1/3」（補強 6）
+    onProgress: (progress) => {
+      if (pipeline === sessionPipeline) sendToOverlay(IPC.recordingProgress, progress)
+    }
   })
   trace = sessionTrace
   pipeline = sessionPipeline
+  levelMeter = new LevelMeter((level) => sendToOverlay(IPC.recordingLevel, level))
 
-  const adapter = createSttAdapter(config.model)
-  const session = adapter.connect(apiKey, config, dictionary, {
+  const adapter = createSttAdapter(sessionConfig.model)
+  const session = adapter.connect(apiKey, sessionConfig, dictionary, {
     onOpen: () => {
       // 録音状態への切り替えとマイク起動は接続を待たない（下の firstPcmHandler / sendToggle）。
       // ここでは貯めていた音声が送られ始めるだけ（keywords を送ったときは設定が通ってから。onReady）
@@ -557,7 +686,7 @@ async function startRecording(fixOriginal: string | null = null): Promise<void> 
   sttSession = session
 
   // 録音中にコピーしたテキストを、話していた区間に添える（感動 A の試作）。録音を始めた時点の中身は拾わない
-  if (!editOriginal && config.clipboardRefs) {
+  if (!editOriginal && sessionConfig.clipboardRefs) {
     clipWatcher = new ClipboardWatcher((text) => {
       const speaking = session.hasUncommittedSpeech
       const count = sessionPipeline.addClip(text, speaking)
@@ -570,17 +699,24 @@ async function startRecording(fixOriginal: string | null = null): Promise<void> 
     })
   }
 
-  // マイクは接続と並行して起動する。音声が届き始めた時点で「録音中」にする（開始音もここで鳴る）。
-  // 接続が開くまで（keywords を送ったときは設定が通るまで）の音声は realtime.ts が貯めて、まとめて送る
-  firstPcmHandler = () => {
-    sessionTrace.setMeta({ startMicMs: sinceStart() })
-    if (!recording) return
+  // 音声が届き始めた（マイクが動き出した）ら「聞き取り中」にする（開始音もここで鳴る）
+  const enterRecording = (): void => {
+    if (!recording || pipeline !== sessionPipeline) return
     setState('recording')
     startLongRecordingWatch()
     // ファイル名を渡すプロジェクトをピルに出す（「接続中」に切り替わるときに消されないよう、聞き取り中になってから）
     void sessionProject?.then((project) => {
       if (project && pipeline === sessionPipeline && recording) broadcast(IPC.projectName, project.name)
     })
+  }
+  // マイクは接続と並行して起動する。
+  // 接続が開くまで（keywords を送ったときは設定が通るまで）の音声は realtime.ts が貯めて、まとめて送る
+  firstPcmHandler = () => {
+    sessionTrace.setMeta({ startMicMs: sinceStart() })
+    if (!recording) return
+    // 長押しの確定前は、確定したときに「聞き取り中」にする（話し始めの音声は、もう送っている）
+    if (holdHidden) deferredEnter = enterRecording
+    else enterRecording()
   }
   sendToggle(true)
 
@@ -592,7 +728,7 @@ async function startRecording(fixOriginal: string | null = null): Promise<void> 
       sessionPipeline,
       sessionTrace,
       editOriginal,
-      config,
+      sessionConfig,
       apiKey,
       usesLlm,
       dictionary,
@@ -607,8 +743,52 @@ async function startRecording(fixOriginal: string | null = null): Promise<void> 
     })
 }
 
-async function stopRecording(): Promise<void> {
+/**
+ * ピルを出し、録音の操作を受け付ける。ふつうは始めてすぐ、長押しでは確定したとき（revealHold）に呼ぶ。
+ * 確定前の長押しを取り消しても、前に貼った文・出していた知らせ・Escape に影響しないように、ここにまとめる
+ */
+function revealSession(): void {
+  // Claude Code の知らせの読み上げがマイクに入らないよう止める（感動 B）
+  stopSpeaking()
+  // 前に貼った文は、この録音の後にはもう取り消しで置き換えない（感動 C）
+  if (sessionMode !== 'fix') markFixStale('new-recording')
+  // 前の録音のあとに出していた知らせ（文字起こしし直しの結果など）は、録音の表示に置き換える
+  clearOverlayNotice(false)
+  // Escape で中断できるようにする（best-effort）
+  globalShortcut.register('Escape', () => cancelRecording())
+  setEscapeOwned(true)
+  showOverlay()
+}
+
+/** 長押しが確定した（0.3 秒押し続けた）。ピルを出し、マイクが動いていれば「聞き取り中」にする */
+function revealHold(): void {
+  if (!holdHidden || !recording) return
+  holdHidden = false
+  revealSession()
+  // 隠している間の状態（接続中）を送る
+  setState(currentState)
+  const enter = deferredEnter
+  deferredEnter = null
+  enter?.()
+}
+
+/** 確定前の長押しをやめる。計測ログにも履歴にも残さない（Option+文字の入力のたびに残さないように） */
+function cancelHiddenHold(): void {
   if (!recording) return
+  console.log('[kotodama] hold: cancelled before it was confirmed')
+  trace = null
+  teardownSession('idle', undefined, 'cancel')
+}
+
+/** 止める。send なら、貼ったあとに Enter を送る（補強 8。送ってよいかは貼るときに確かめる） */
+async function stopRecording(options: { send?: boolean } = {}): Promise<void> {
+  if (!recording) return
+  // 長押しの確定前に止めることはない（離したら取り消し）。念のため、確定していなければやめる
+  if (holdHidden) {
+    cancelHiddenHold()
+    return
+  }
+  if (options.send && sessionRecord && sessionMode === 'dictate') sessionRecord.send = true
   clearLongRecordingTimers()
   // 停止の直前（見張りの間隔より短い間）にコピーしたものも拾ってから止める
   clipWatcher?.check()
@@ -665,6 +845,47 @@ function correctionDeadline(
 }
 
 const PASTE_KEY = process.platform === 'darwin' ? '⌘V' : 'Ctrl+V'
+/** 貼ってから Enter を送るまで待つ時間（アプリが貼り付けを反映する前に送らないように。補強 8） */
+const SEND_AFTER_PASTE_MS = 120
+/** 送信しなかった理由などの知らせを出しておく時間 */
+const AFTER_NOTICE_MS = 3500
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** 止めて送信の結果（計測ログに残す） */
+type SendResult = 'sent' | 'not-allowed' | 'app-changed' | 'incomplete' | 'not-pasted' | 'failed'
+
+/**
+ * 貼ったあとに Enter を送る（補強 8）。アプリ別の設定で送信を許したアプリが、今も前面にあるときだけ。
+ * 誤って送ると取り消せないので、確かめられなければ送らない
+ */
+async function sendEnterIfAllowed(profile: AppProfile | null): Promise<SendResult> {
+  if (!profile?.sendEnter) return 'not-allowed'
+  const now = await getFrontApp().catch(() => null)
+  if (!now || now.bundleId !== profile.bundleId) return 'app-changed'
+  // 送ったあとは、取り消し（Cmd+Z）で貼った文を置き換えられない（感動 C）
+  markFixStale('sent')
+  await sleep(SEND_AFTER_PASTE_MS)
+  try {
+    await pressEnter()
+  } catch (err) {
+    console.error('[kotodama] send: could not press Enter:', err instanceof Error ? err.message : err)
+    return 'failed'
+  }
+  return 'sent'
+}
+
+/** 送らなかったときに、止めた後のピルに出す文 */
+function sendSkippedNotice(result: SendResult, profile: AppProfile | null): string | null {
+  if (result === 'not-allowed') {
+    return profile
+      ? `${profile.name} では送信を許していないので、貼るだけにしました（設定の「アプリ別」）`
+      : 'このアプリでは送信を許していないので、貼るだけにしました（設定の「アプリ別」で許せます）'
+  }
+  if (result === 'app-changed') return '前面のアプリが変わったので、送信しませんでした'
+  if (result === 'failed') return 'Enter を送れませんでした（貼るところまでは済んでいます）'
+  return null
+}
 /** 貼れなかったとき（アクセシビリティの許可がない）にピルへ出す文 */
 const COPIED_MESSAGE = `アクセシビリティの許可がないので貼れませんでした。${PASTE_KEY} で貼ってください`
 
@@ -792,11 +1013,17 @@ async function finishSession(
       teardownSession('idle', undefined, 'empty')
       return
     }
+    // Claude Code への返事（感動 B）。貼らずにフックへ返す
+    if (record.mode === 'reply') {
+      finishReply(text, raw, record, sessionTrace, incomplete ? { missing, outcome: incompleteOutcome, pcm: audio.take() } : null)
+      return
+    }
   }
 
   let delivered: 'pasted' | 'copied'
   try {
-    delivered = await pasteOrCopy(text)
+    // 音声編集では、戻す設定のとき、選択を調べる前の中身に戻す（補強 5）
+    delivered = await pasteOrCopy(text, editOriginal ? record.clipboardBefore : undefined)
   } catch (err) {
     // キー送出に失敗した。文はクリップボードに入っている（貼り付けはクリップボードを経由する）
     const message = err instanceof Error ? err.message : '貼り付けに失敗しました'
@@ -810,6 +1037,14 @@ async function finishSession(
   sessionTrace.setMeta({ chars: text.length })
   // 貼った文を、声で直す相手にする（感動 C）。選択範囲の書き換え・貼れなかった文は、直せるが取り消しでは置き換えない
   rememberResult(text, delivered === 'copied' ? 'not-pasted' : editOriginal ? 'selection-edit' : null)
+  // 止めて送信（補強 8）。足りない分があるときは送らない（確定した分だけの文を送ってしまわないように）
+  let sendResult: SendResult | null = null
+  if (record.send) {
+    sendResult =
+      delivered !== 'pasted' ? 'not-pasted' : incomplete ? 'incomplete' : await sendEnterIfAllowed(record.profile)
+    sessionTrace.setMeta({ send: sendResult })
+    if (sendResult === 'sent') console.log('[kotodama] send: pressed Enter after the paste')
+  }
 
   // 足りない分があれば、音声を残して文字起こしし直せるようにする
   const pcm = incomplete ? audio.take() : null
@@ -843,13 +1078,62 @@ async function finishSession(
   }
   if (incomplete) {
     sessionTrace.report(incompleteOutcome, gaveUp?.message)
-    const kept = pcm ? '（音声は履歴に残しました）' : ''
+    // 送らなかったことを先に書く（ピルは 2 行で切れるので、大事なほうを前に）
+    const notes = [sendResult === 'incomplete' ? '送信はしていません' : null, pcm ? '音声は履歴に残しました' : null].filter(Boolean)
+    const kept = notes.length ? `（${notes.join('。')}）` : ''
     const what = gaveUp ? '確定した分' : '聞き取れた分'
     teardownSession('error', `${missing}。${what}を貼りました${kept}`, incompleteOutcome)
     return
   }
   sessionTrace.report('ok')
   teardownSession('idle', undefined, 'ok')
+  const skipped = sendResult ? sendSkippedNotice(sendResult, record.profile) : null
+  if (skipped) showOverlayNotice({ text: skipped, tone: 'info' }, AFTER_NOTICE_MS)
+}
+
+/** 返事をピルに出すときの長さ */
+const REPLY_PREVIEW_CHARS = 30
+
+/**
+ * Claude Code への返事の後半（感動 B）。待っているフックに返す。
+ * 足りない分がある返事は返さない（意図と違う指示で作業を続けさせない）。フックが待つのをやめていたらクリップボードに入れる
+ */
+function finishReply(
+  text: string,
+  raw: string,
+  record: SessionRecord,
+  sessionTrace: LatencyTrace,
+  incomplete: { missing: string; outcome: SessionOutcome; pcm: Buffer | null } | null
+): void {
+  if (incomplete) {
+    saveHistory(record, { raw, text, outcome: 'partial', note: `${incomplete.missing}（返事は返していません）` }, incomplete.pcm)
+    sessionTrace.report(incomplete.outcome, incomplete.missing)
+    teardownSession('error', `${incomplete.missing}。返事は返さず、履歴に残しました`, incomplete.outcome)
+    return
+  }
+  const claim = record.reply
+  const delivery = claim ? deliverReply(claim, text) : 'gone'
+  sessionTrace.mark('paste')
+  sessionTrace.setMeta({ chars: text.length, reply: delivery })
+  if (delivery === 'gone') {
+    copyText(text)
+    saveHistory(record, { raw, text, outcome: 'copied', note: 'Claude Code が待つのをやめていたので、返せませんでした' }, null)
+    sessionTrace.report('copied')
+    teardownSession('error', `Claude Code が待つのをやめていました。返事はクリップボードに入れました`, 'copied')
+    return
+  }
+  const test = delivery === 'test'
+  saveHistory(record, { raw, text, outcome: 'pasted', note: test ? '窓口の試しへの返事です（どこにも送っていません）' : null }, null)
+  sessionTrace.report('ok')
+  teardownSession('idle', undefined, 'ok')
+  const flat = text.replace(/\s+/g, ' ').trim()
+  const preview = [...flat].length > REPLY_PREVIEW_CHARS ? `${[...flat].slice(0, REPLY_PREVIEW_CHARS).join('')}…` : flat
+  showOverlayNotice(
+    test
+      ? { title: '試しの返事を受け取りました', text: preview, tone: 'ok' }
+      : { title: `${claim?.label ?? 'Claude Code'} に返しました`, text: preview, tone: 'ok' },
+    AFTER_NOTICE_MS
+  )
 }
 
 /**
@@ -898,8 +1182,9 @@ export async function startFixRecording(original: string): Promise<void> {
   await startRecording(original)
 }
 
-export async function toggleRecording(): Promise<void> {
-  if (recording) await stopRecording()
+/** 録音のホットキー・トレイ。send は「止めて送信」のホットキー（止めるときだけ効く） */
+export async function toggleRecording(options: { send?: boolean } = {}): Promise<void> {
+  if (recording) await stopRecording(options)
   else await startRecording()
 }
 
@@ -909,10 +1194,63 @@ function cancelRecording(): void {
   teardownSession('idle', undefined, 'cancel')
 }
 
-/** Ctrl ダブルタップ用。finalizing 中は開始しない。 */
-export function onCtrlKey(): void {
-  if (recording) void stopRecording()
+/** Ctrl ダブルタップ用。finalizing 中は開始しない。Shift を押しながら止めたら送信する（補強 8） */
+export function onCtrlKey(info: { shift?: boolean } = {}): void {
+  if (recording) void stopRecording({ send: info.shift })
   else if (currentState !== 'finalizing') void startRecording()
+}
+
+// --- 長押し録音（補強 10）。global-keys.ts が、押した・確定した・取り消した・離したを知らせる ---
+
+/** 長押しの操作を順に処理する（開始の await が終わってから、確定・取り消し・停止を当てる） */
+let holdChain: Promise<void> = Promise.resolve()
+/** 押している最中の長押し。離した・取り消したら null */
+let activeHold: HoldPress | null = null
+
+/** 長押しのキーを押した。裏で録音を始める（マイクの起動に約 0.3 秒かかるので、確定を待たずに始める） */
+export function onHoldPress(): void {
+  if (activeHold || isSessionActive()) return
+  const press: HoldPress = { cancelled: false, confirmed: false, failure: null }
+  activeHold = press
+  holdChain = holdChain.then(() => startRecording(null, press)).catch((err) => {
+    console.error('[kotodama] hold: could not start:', err instanceof Error ? err.message : err)
+  })
+}
+
+/** 0.3 秒押し続けた。ピルを出して録音を確定する */
+export function onHoldConfirm(): void {
+  const press = activeHold
+  if (!press) return
+  press.confirmed = true
+  holdChain = holdChain.then(() => {
+    if (sessionHold === press) revealHold()
+    else if (press.failure && !isSessionActive()) {
+      // 始められなかった理由は、長押しと分かってから出す
+      setState('error', press.failure)
+      if (press.failure === 'APIキーが未設定です') openSettingsWindow()
+    }
+  })
+}
+
+/** 確定前に離した・ほかのキーを押した（Option+文字など）。何も残さずにやめる */
+export function onHoldCancel(): void {
+  const press = activeHold
+  if (!press) return
+  activeHold = null
+  press.cancelled = true
+  holdChain = holdChain.then(() => {
+    if (sessionHold === press && holdHidden) cancelHiddenHold()
+  })
+}
+
+/** 確定したあとに離した。止めて貼る。Shift を押しながら離したら送信する（補強 8） */
+export function onHoldRelease(info: { shift?: boolean } = {}): void {
+  const press = activeHold
+  if (!press) return
+  activeHold = null
+  holdChain = holdChain.then(async () => {
+    if (sessionHold === press && recording) await stopRecording({ send: info.shift })
+  })
 }
 
 /** renderer 側の音声初期化失敗をエラー表示する。 */

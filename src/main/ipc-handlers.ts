@@ -13,8 +13,13 @@ import {
   getActiveFixHotkey,
   getActiveHotkey,
   getActivePasteLastHotkey,
+  getActiveSendHotkey,
   registerHotkeys
 } from './hotkeys'
+import { applyLoginItem, getLoginItemState, isLoginItemSupported } from './login-item'
+import { configureClipboardRestore, copyText } from './text-injector'
+import { recentApps } from './app-profiles'
+import { agentBridgeStatus, configureAgentBridge, testAgentBridge } from './agent-bridge'
 import { clearLearning, dismissLearned, forgetLearnedCovered, learningSummary } from './term-learning'
 import { inspectProjectFolder } from './project-terms'
 import { clearHistory, configureHistory, deleteHistory, historyPayload } from './history'
@@ -29,6 +34,17 @@ import {
   resetMacPermissions,
   runMacPermissionOnboarding
 } from './permissions'
+
+/** 読むときは、ログイン時の起動を OS 側の状態にする（システム設定で外されたら OFF に見える。補強 11） */
+function withLoginItem(config: AppConfig): AppConfig {
+  return isLoginItemSupported() ? { ...config, launchAtLogin: getLoginItemState().enabled } : config
+}
+
+/** 保存した設定を、録音以外の仕組み（クリップボードの戻し・Claude Code の窓口）に当てはめる。起動時にも呼ぶ */
+export function applyRuntimeConfig(config: AppConfig): void {
+  configureClipboardRestore(config.restoreClipboard)
+  configureAgentBridge(config)
+}
 
 /**
  * renderer → main の IPC チャネルを登録する。
@@ -60,13 +76,24 @@ export function registerIpcHandlers(): void {
 
   // --- アプリ設定（invoke/handle: 戻り値あり） ---
 
-  ipcMain.handle(IPC.getConfig, () => loadConfig())
+  ipcMain.handle(IPC.getConfig, () => withLoginItem(loadConfig()))
   ipcMain.handle(IPC.setConfig, (_e, partial: Partial<AppConfig>): SetConfigResult => {
     const previous = loadConfig()
     let merged = saveConfig(partial)
 
+    // ログイン時の起動は、OS 側の状態と違うときだけ登録し直す（補強 11）
+    let loginItemError: string | null = null
+    if (typeof partial.launchAtLogin === 'boolean' && isLoginItemSupported()) {
+      if (partial.launchAtLogin !== getLoginItemState().enabled) loginItemError = applyLoginItem(partial.launchAtLogin)
+    }
+
     // ホットキー文字列を OS グローバルショートカットとして再登録
-    const { hotkeyOk, pasteLastOk, fixOk } = registerHotkeys(merged.hotkey, merged.pasteLastHotkey, merged.fixHotkey)
+    const { hotkeyOk, pasteLastOk, fixOk, sendOk } = registerHotkeys(
+      merged.hotkey,
+      merged.pasteLastHotkey,
+      merged.fixHotkey,
+      merged.sendHotkey
+    )
     const activeHotkey = getActiveHotkey()
     // 登録失敗時は直前の有効キーへロールバック（activeHotkey が空文字でも有効＝Windows デフォルト）
     if (!hotkeyOk && merged.hotkey.trim() !== activeHotkey) {
@@ -80,10 +107,15 @@ export function registerIpcHandlers(): void {
     if (!fixOk && merged.fixHotkey.trim() !== activeFix) {
       merged = saveConfig({ fixHotkey: activeFix })
     }
+    const activeSend = getActiveSendHotkey()
+    if (!sendOk && merged.sendHotkey.trim() !== activeSend) {
+      merged = saveConfig({ sendHotkey: activeSend })
+    }
     // 「履歴を残す」を OFF にしたら、保存済みの履歴と音声をディスクから消す（メモリには残す）
     configureHistory(merged)
 
     applyKeyHook(merged)
+    applyRuntimeConfig(merged)
     reportHookState()
     // 候補を辞書に入れて保存したら、その直し方はもう数えない（辞書を消しても、また直されたら候補に戻る）
     forgetLearnedCovered(merged.dictionary)
@@ -91,7 +123,32 @@ export function registerIpcHandlers(): void {
       void runMacPermissionOnboarding()
     }
 
-    return { config: merged, hotkeyOk, pasteLastHotkeyOk: pasteLastOk, fixHotkeyOk: fixOk }
+    return {
+      config: withLoginItem(merged),
+      hotkeyOk,
+      pasteLastHotkeyOk: pasteLastOk,
+      fixHotkeyOk: fixOk,
+      sendHotkeyOk: sendOk,
+      loginItemError
+    }
+  })
+  ipcMain.handle(IPC.loginItemGet, () => getLoginItemState())
+
+  // --- アプリ別の設定（補強 9）。候補は録音を始めたときの前面のアプリ（メモリだけ） ---
+
+  ipcMain.handle(IPC.recentApps, () => recentApps())
+
+  // --- Claude Code の窓口（感動 B の試作） ---
+
+  ipcMain.handle(IPC.agentStatus, () => agentBridgeStatus())
+  ipcMain.handle(IPC.agentCopySnippet, () => {
+    const snippet = agentBridgeStatus().snippet
+    if (!snippet) return false
+    copyText(snippet)
+    return true
+  })
+  ipcMain.handle(IPC.agentTest, () => {
+    if (agentBridgeStatus().running) testAgentBridge()
   })
 
   // --- 結果の履歴（補強 4）と、残した音声の文字起こしし直し（補強 1） ---

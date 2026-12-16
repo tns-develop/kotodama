@@ -73,6 +73,13 @@ export function CorrectionPanel({ config, update }: ConfigPanelProps) {
           disabled={!config.llmCorrection}
           onChange={(v) => update('correctionWait', v)}
         />
+        <SwitchRow
+          label="短い発話は補正を待たずに貼る"
+          description="「了解です」のような短い区切り（15 文字以下で、カタカナ・英字・数字を含まないもの）は、停止後に補正を待たず、辞書の置換だけで貼ります。補正が先に終わっていれば補正後の文を使います。"
+          checked={config.quickShortSegments}
+          disabled={!config.llmCorrection}
+          onChange={(v) => update('quickShortSegments', v)}
+        />
       </SettingGroup>
 
       {/* 前面のアプリとウィンドウ名を取れるのは macOS だけ */}

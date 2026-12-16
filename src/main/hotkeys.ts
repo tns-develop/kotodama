@@ -1,18 +1,36 @@
 import { globalShortcut } from 'electron'
 import type { AppConfig } from '@shared/ipc'
-import { setSingleTapHandler, startDoubleCtrl, stopDoubleCtrl, type SingleTapHandler } from './global-keys'
-import { isRecording, isSessionActive, onCtrlKey, startFixRecording, toggleRecording } from './recording'
+import {
+  setHoldKey,
+  setSingleTapHandler,
+  startDoubleCtrl,
+  stopDoubleCtrl,
+  type HoldHandler,
+  type SingleTapHandler
+} from './global-keys'
+import {
+  isRecording,
+  isSessionActive,
+  onCtrlKey,
+  onHoldCancel,
+  onHoldConfirm,
+  onHoldPress,
+  onHoldRelease,
+  startFixRecording,
+  toggleRecording
+} from './recording'
 import { pasteLatestResult } from './history-actions'
 import { canTapFix, configureVoiceFix, fixTargetText, isVoiceFixEnabled, setOwnHotkeys } from './voice-fix'
 import { showOverlayNotice } from './windows'
 
 /**
- * ホットキー管理。録音の開始・終了と、任意の 2 つ（最後の結果をもう一度貼る〔補強 4〕・直前の結果を声で直す〔感動 C〕）。
- * 登録に失敗したら直前の有効キーへ自動復帰する。外すのは自分で登録したキーだけ（録音中の Escape は残す）
+ * ホットキー管理。録音の開始・終了と、任意の 3 つ（最後の結果をもう一度貼る〔補強 4〕・直前の結果を声で直す〔感動 C〕・
+ * 止めて送信〔補強 8〕）。登録に失敗したら直前の有効キーへ自動復帰する。外すのは自分で登録したキーだけ（録音中の Escape は残す）
  */
 let activeHotkey = ''
 let activePasteLastHotkey = ''
 let activeFixHotkey = ''
+let activeSendHotkey = ''
 
 function tryRegister(accelerator: string, callback: () => void): boolean {
   try {
@@ -54,6 +72,16 @@ function startFix(): void {
 
 const onToggle = (): void => void toggleRecording()
 const onPasteLast = (): void => void pasteLatestResult()
+/** 録音中なら止めて送信、待機中なら録音を始める */
+const onSend = (): void => void toggleRecording({ send: true })
+
+/** 長押し録音（補強 10） */
+const holdHandler: HoldHandler = {
+  press: onHoldPress,
+  confirm: onHoldConfirm,
+  cancel: onHoldCancel,
+  release: onHoldRelease
+}
 
 /** 貼った直後（ほかの操作をする前）の Control 1 回（macOS）。2 回目を待ってから始める */
 const fixTap: SingleTapHandler = {
@@ -86,23 +114,27 @@ function registerOptional(
 }
 
 /**
- * 3 つのホットキーを登録し直す。失敗したものは直前の有効キーに戻す（戻せなければ未登録）。
- * 同じキーを複数に割り当てたら、後のほう（最後の結果・声で直す）を失敗にする
+ * 4 つのホットキーを登録し直す。失敗したものは直前の有効キーに戻す（戻せなければ未登録）。
+ * 同じキーを複数に割り当てたら、後のほう（最後の結果・声で直す・止めて送信）を失敗にする
  */
 export function registerHotkeys(
   hotkey: string,
   pasteLastHotkey: string,
-  fixHotkey: string
-): { hotkeyOk: boolean; pasteLastOk: boolean; fixOk: boolean } {
+  fixHotkey: string,
+  sendHotkey = ''
+): { hotkeyOk: boolean; pasteLastOk: boolean; fixOk: boolean; sendOk: boolean } {
   const previousHotkey = activeHotkey
   const previousPasteLast = activePasteLastHotkey
   const previousFix = activeFixHotkey
+  const previousSend = activeSendHotkey
   unregister(activeHotkey)
   unregister(activePasteLastHotkey)
   unregister(activeFixHotkey)
+  unregister(activeSendHotkey)
   activeHotkey = ''
   activePasteLastHotkey = ''
   activeFixHotkey = ''
+  activeSendHotkey = ''
 
   let hotkeyOk = true
   const main = hotkey.trim()
@@ -124,10 +156,17 @@ export function registerHotkeys(
     startFix
   )
   activeFixHotkey = fix.active
+  const send = registerOptional(
+    sendHotkey,
+    previousSend,
+    [activeHotkey, activePasteLastHotkey, activeFixHotkey].filter(Boolean),
+    onSend
+  )
+  activeSendHotkey = send.active
 
   // 貼ったあとに押されても、声で直すときの「ほかの操作」と数えない
-  setOwnHotkeys([activeHotkey, activePasteLastHotkey, activeFixHotkey].filter(Boolean))
-  return { hotkeyOk, pasteLastOk: pasteLast.ok, fixOk: fix.ok }
+  setOwnHotkeys([activeHotkey, activePasteLastHotkey, activeFixHotkey, activeSendHotkey].filter(Boolean))
+  return { hotkeyOk, pasteLastOk: pasteLast.ok, fixOk: fix.ok, sendOk: send.ok }
 }
 
 export function getActiveHotkey(): string {
@@ -142,13 +181,18 @@ export function getActiveFixHotkey(): string {
   return activeFixHotkey
 }
 
+export function getActiveSendHotkey(): string {
+  return activeSendHotkey
+}
+
 /**
- * キーの見張り（uiohook）を設定に合わせる。Control の操作（ダブルタップ）と、
- * 声で直す（感動 C）ための Control 1 回・貼ったあとの操作の見張り
+ * キーの見張り（uiohook）を設定に合わせる。Control の操作（ダブルタップ。止めるときの Shift で送信）と、
+ * 声で直す（感動 C）ための Control 1 回・貼ったあとの操作の見張り、長押し録音（補強 10）
  */
-export function applyKeyHook(config: Pick<AppConfig, 'doubleControl' | 'voiceFix'>): void {
+export function applyKeyHook(config: Pick<AppConfig, 'doubleControl' | 'voiceFix' | 'holdKey'>): void {
   configureVoiceFix(config.voiceFix)
   setSingleTapHandler(config.voiceFix ? fixTap : null)
+  setHoldKey(config.holdKey || null, config.holdKey ? holdHandler : null)
   if (config.doubleControl) startDoubleCtrl(onCtrlKey)
   else stopDoubleCtrl()
 }

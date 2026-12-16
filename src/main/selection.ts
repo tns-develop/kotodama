@@ -8,6 +8,12 @@
  */
 import { clipboard } from 'electron'
 import { pressWithModifier } from './keyboard'
+import {
+  flushClipboardRestore,
+  restoreClipboardSnapshot,
+  takeClipboardSnapshot,
+  type ClipboardSnapshot
+} from './clipboard-snapshot'
 
 /** これを超える選択は編集対象にせず通常の音声入力へフォールバックする */
 const MAX_EDIT_SELECTION_LENGTH = 6000
@@ -43,12 +49,21 @@ function copyWithoutSelectionReason(text: string): string | null {
   return null
 }
 
+/** 見つけた選択と、選択を調べる前のクリップボードの中身 */
+export interface CapturedSelection {
+  text: string
+  /** Cmd+C の前のクリップボード。貼り付けたあとに戻すとき（設定が ON）に使う */
+  before: ClipboardSnapshot
+}
+
 /**
  * 選択テキストがあればコピーして返す。無い/長すぎる/失敗した場合は null を返し、
- * クリップボードは呼び出し前の内容へ戻す（検出用コピーの副作用を残さない）。
+ * クリップボードは呼び出し前の中身（文字だけでなく画像・HTML なども）へ戻す（検出用コピーの副作用を残さない。補強 5）。
  */
-export async function captureSelectionIfAny(): Promise<string | null> {
-  const before = clipboard.readText()
+export async function captureSelectionIfAny(): Promise<CapturedSelection | null> {
+  // 前の貼り付けの戻しを待っていたら、先に戻す（戻す前の中身を控えないように）
+  flushClipboardRestore()
+  const before = takeClipboardSnapshot()
   try {
     // 「コピー前後の差分」で判定すると、選択内容が偶然クリップボードと同一だった場合に
     // 選択なしと誤判定する。クリアしてから「何か入ったか」で判定する。
@@ -60,13 +75,13 @@ export async function captureSelectionIfAny(): Promise<string | null> {
     const after = clipboard.readText()
     if (after && after.length <= MAX_EDIT_SELECTION_LENGTH) {
       const reason = copyWithoutSelectionReason(after)
-      if (!reason) return after
+      if (!reason) return { text: after, before }
       console.log(`[kotodama] no selection: ${reason}`)
     }
   } catch (err) {
     console.error('[kotodama] selection capture failed:', err instanceof Error ? err.message : err)
   }
   // 選択なし / 上限超え / 失敗はすべてここを通り、元のクリップボードへ復元する
-  clipboard.writeText(before)
+  restoreClipboardSnapshot(before)
   return null
 }

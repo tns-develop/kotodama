@@ -1,8 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import {
+  AgentBridgeStatus,
   AppConfig,
+  CorrectionProgress,
   IPC,
   KotodamaApi,
+  LoginItemState,
   LongRecordingAction,
   MacPermissionStatus,
   OverlayNotice,
@@ -13,6 +16,7 @@ import {
 import type { HistoryListPayload, RetranscribeResult } from '@shared/history'
 import type { LearningSummary } from '@shared/learning'
 import type { ProjectFolderStatus } from '@shared/project'
+import type { RecentApp } from '@shared/profiles'
 
 /**
  * IPC リスナーを登録し、解除関数を返す。StrictMode の二重マウントや再レンダーで
@@ -35,6 +39,8 @@ const api: KotodamaApi = {
   onSegmentFailures: (cb) => listen<number>(IPC.segmentFailures, (count) => cb(count)),
   onNotice: (cb) => listen<OverlayNotice | null>(IPC.overlayNotice, (notice) => cb(notice)),
   onHistory: (cb) => listen<HistoryListPayload>(IPC.historyChanged, (payload) => cb(payload)),
+  onLevel: (cb) => listen<number>(IPC.recordingLevel, (level) => cb(level)),
+  onProgress: (cb) => listen<CorrectionProgress | null>(IPC.recordingProgress, (progress) => cb(progress)),
   sendPcm: (buf) => ipcRenderer.send(IPC.audioPcm, buf),
   sendAudioEnd: () => ipcRenderer.send(IPC.audioEnd),
   reportAudioError: (message) => ipcRenderer.send(IPC.audioError, message),
@@ -67,7 +73,12 @@ const api: KotodamaApi = {
   copyHistory: (id, which) => ipcRenderer.invoke(IPC.historyCopy, id, which) as Promise<boolean>,
   retranscribeHistory: (id) =>
     ipcRenderer.invoke(IPC.historyRetranscribe, id) as Promise<RetranscribeResult>,
-  openHistory: () => ipcRenderer.send(IPC.historyOpen)
+  openHistory: () => ipcRenderer.send(IPC.historyOpen),
+  getLoginItem: () => ipcRenderer.invoke(IPC.loginItemGet) as Promise<LoginItemState>,
+  getRecentApps: () => ipcRenderer.invoke(IPC.recentApps) as Promise<RecentApp[]>,
+  getAgentStatus: () => ipcRenderer.invoke(IPC.agentStatus) as Promise<AgentBridgeStatus>,
+  copyAgentSnippet: () => ipcRenderer.invoke(IPC.agentCopySnippet) as Promise<boolean>,
+  testAgentBridge: () => ipcRenderer.invoke(IPC.agentTest) as Promise<void>
 }
 
 contextBridge.exposeInMainWorld('api', api)

@@ -82,7 +82,7 @@ export function ensureAccessibilityAccess(promptIfNeeded = true): boolean {
 /** キーの見張り（uiohook）が要る設定か。Control の操作と、声で直す（感動 C、macOS）ための見張り */
 function needsKeyHook(): boolean {
   const config = loadConfig()
-  return config.doubleControl || (config.voiceFix && process.platform === 'darwin')
+  return config.doubleControl || (process.platform === 'darwin' && (config.voiceFix || config.holdKey !== ''))
 }
 
 function stopWatcher(): void {

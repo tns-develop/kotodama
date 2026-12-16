@@ -126,6 +126,7 @@ export function HistoryView() {
                 {entry.app && <span className="history-app">{entry.app}</span>}
                 {entry.mode === 'edit' && <span className="history-mode">音声編集</span>}
                 {entry.mode === 'fix' && <span className="history-mode">声で直した</span>}
+                {entry.mode === 'reply' && <span className="history-mode">Claude Code に返事</span>}
                 {badge && <Badge tone={badge.tone}>{badge.label}</Badge>}
               </div>
               {entry.note && <p className="history-note">{entry.note}</p>}

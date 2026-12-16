@@ -1,8 +1,9 @@
 import { app, safeStorage } from 'electron'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { AppConfig, getDefaultConfig } from '@shared/ipc'
+import { AGENT_REPLY_SECONDS, AppConfig, getDefaultConfig } from '@shared/ipc'
 import { sanitizeDictionary } from '@shared/dictionary'
+import { sanitizeProfiles } from '@shared/profiles'
 import { sanitizeProjectFolders } from '@shared/project'
 import { sanitizeHistoryMax } from '@shared/history'
 
@@ -51,6 +52,15 @@ export function loadConfig(): AppConfig {
     if (typeof merged.pasteLastHotkey !== 'string') merged.pasteLastHotkey = ''
     if (typeof merged.fixHotkey !== 'string') merged.fixHotkey = ''
     if (typeof merged.voiceFix !== 'boolean') merged.voiceFix = defaults.voiceFix
+    for (const key of ['launchAtLogin', 'restoreClipboard', 'quickShortSegments', 'agentBridge', 'agentSpeak'] as const) {
+      if (typeof merged[key] !== 'boolean') merged[key] = defaults[key]
+    }
+    merged.appProfiles = sanitizeProfiles(merged.appProfiles)
+    if (typeof merged.sendHotkey !== 'string') merged.sendHotkey = ''
+    if (merged.holdKey !== 'rightOption' && merged.holdKey !== 'rightCommand') merged.holdKey = ''
+    if (!(AGENT_REPLY_SECONDS as readonly number[]).includes(merged.agentReplySeconds)) {
+      merged.agentReplySeconds = defaults.agentReplySeconds
+    }
     // 判定は保存ファイル側。マージ後だと defaults の rev で寄せ済みに見える。
     if (parsed.modelCatalogRev == null) {
       merged.model = defaults.model

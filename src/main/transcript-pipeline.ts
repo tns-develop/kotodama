@@ -7,9 +7,12 @@
  *
  * 文字起こしが最後まで返らない（停止後の時間切れ・接続が切れた）ときは giveUp() で確定待ちをやめ、
  * 確定した区間だけで finalize() する（補強 1。確定した文を捨てない）。
+ *
+ * 短い区切り（15 文字以下で、カタカナ・英字・数字を含まない）は、停止後に補正を待たない（補強 7。設定で OFF にできる）。
+ * 用語は辞書の置換で直っている。補正が先に終わっていれば補正後の文を使う
  */
 import { performance } from 'node:perf_hooks'
-import { AppConfig } from '@shared/ipc'
+import { AppConfig, CorrectionLevel, CorrectionProgress } from '@shared/ipc'
 import type { DictionaryEntry } from '@shared/dictionary'
 import { applyRuleDictionary, correctSegment, type ProjectFilesPrompt } from './post-process'
 import { LatencyTrace } from './latency'
@@ -39,6 +42,8 @@ interface Segment {
   controller: AbortController | null
   correction: Promise<void> | null
   endCorrection: CorrectionEnd | null
+  /** 補正が終わった（成功・失敗・中断のどれでも） */
+  correctionSettled: boolean
 }
 
 export interface PipelineOptions {
@@ -56,6 +61,8 @@ export interface PipelineOptions {
   trace: LatencyTrace
   /** オーバーレイに出す全文が変わったときに呼ばれる */
   onDisplayText: (text: string) => void
+  /** 停止後に待っている補正の進み具合（補強 6）。待ち終わったら null */
+  onProgress?: (progress: CorrectionProgress | null) => void
 }
 
 /** 録音中にコピーしたテキスト。ordinal は添える区間（何番目の commit か） */
@@ -65,6 +72,25 @@ interface Clip extends ClipText {
 
 /** 日本語・中国語の文字と全角記号。境界がこれならスペースを入れずにつなぐ */
 const CJK_OR_FULLWIDTH = /[　-〿぀-ヿ㐀-鿿豈-﫿＀-￯]/
+
+/** 停止後に補正を待たない区切りの長さの上限（補強 7） */
+export const QUICK_SEGMENT_MAX_CHARS = 15
+/** カタカナ（半角も）・長音・英字・数字（全角も）。用語やコードが混ざっている区切りは補正を待つ */
+const NEEDS_CORRECTION_CHARS = /[ァ-ヺーｦ-ﾟA-Za-z0-9Ａ-Ｚａ-ｚ０-９]/
+/** フィラー・言いよどみ。整える強さが「表記だけ」でないなら、消すために補正を待つ */
+const FILLER_PATTERN = /(えっと|えと|あのー?|あー|うーん|うん|そのー|まあ|なんか|えー)/
+
+/**
+ * 停止後に補正を待たなくてよい短い区切りか（補強 7）。15 文字以下で、カタカナ・英字・数字を含まない。
+ * フィラーを消す・言い直しを整える設定なら、フィラーを含む区切りは待つ
+ */
+export function isQuickSegment(raw: string, level: CorrectionLevel): boolean {
+  const text = raw.trim()
+  if (!text || [...text].length > QUICK_SEGMENT_MAX_CHARS) return false
+  if (NEEDS_CORRECTION_CHARS.test(text)) return false
+  if (level !== 'notation' && FILLER_PATTERN.test(text)) return false
+  return true
+}
 
 /** 区間をつなぐ。境界が CJK 文字・全角記号なら空文字、それ以外は半角スペース。 */
 export function joinSegments(parts: string[]): string {
@@ -96,6 +122,8 @@ export class TranscriptPipeline {
   private aborted = false
   /** 確定待ちをやめた理由。null なら最後まで待っている */
   private gaveUpReason: { outcome: 'timeout' | 'error'; message: string } | null = null
+  /** 停止後に待っている補正（進み具合を知らせる相手）。finalize の間だけ */
+  private progressTargets: Segment[] | null = null
 
   constructor(private readonly opts: PipelineOptions) {}
 
@@ -212,9 +240,15 @@ export class TranscriptPipeline {
     let latest: number | null = null
     for (const seg of this.segments) {
       if (!seg.correction || seg.corrected !== null || seg.correctionStartedAt === null) continue
+      if (this.skipsWait(seg)) continue
       if (latest === null || seg.correctionStartedAt > latest) latest = seg.correctionStartedAt
     }
     return latest
+  }
+
+  /** 停止後にこの区切りの補正を待たないか（補強 7） */
+  private skipsWait(seg: Segment): boolean {
+    return !!this.opts.config.quickShortSegments && isQuickSegment(seg.raw ?? '', this.opts.config.correctionLevel)
   }
 
   /** 確定テキストを連結したもの（音声編集の指示文に使う） */
@@ -243,19 +277,26 @@ export class TranscriptPipeline {
       console.warn(`[kotodama] ${strays.length} uncommitted segment(s) ignored at finalize`)
     }
 
-    const outstanding = this.segments
-      .filter((s) => s.correction && s.corrected === null)
-      .map((s) => s.correction as Promise<void>)
+    const pending = this.segments.filter((s) => s.correction && s.corrected === null && !s.correctionSettled)
+    // 短い区切りは待たない（補強 7）。待つ相手に入れず、締切が来たら下で打ち切る
+    const waited = pending.filter((s) => !this.skipsWait(s))
+    const quickSkipped = pending.length - waited.length
+    if (quickSkipped) this.opts.trace.setMeta({ quickSkipped })
     const remaining = deadlineAt - performance.now()
-    if (outstanding.length && remaining > 0) {
+    if (waited.length && remaining > 0) {
+      // 進み具合（補正中 1/3）。数えるのは、停止した時点でまだ終わっていなかった区切り
+      this.progressTargets = waited
+      this.emitProgress()
       let timer: ReturnType<typeof setTimeout> | null = null
       await Promise.race([
-        Promise.all(outstanding),
+        Promise.all(waited.map((s) => s.correction as Promise<void>)),
         new Promise<void>((resolve) => {
           timer = setTimeout(resolve, remaining)
         })
       ])
       if (timer) clearTimeout(timer)
+      this.progressTargets = null
+      this.opts.onProgress?.(null)
     }
 
     let anyCorrection = false
@@ -342,7 +383,8 @@ export class TranscriptPipeline {
         correctionStartedAt: null,
         controller: null,
         correction: null,
-        endCorrection: null
+        endCorrection: null,
+        correctionSettled: false
       }
       this.byId.set(itemId, seg)
       this.segments.push(seg)
@@ -371,6 +413,16 @@ export class TranscriptPipeline {
         }
       })
       .catch(() => end('failed'))
+      .finally(() => {
+        seg.correctionSettled = true
+        if (this.progressTargets?.includes(seg)) this.emitProgress()
+      })
+  }
+
+  private emitProgress(): void {
+    const targets = this.progressTargets
+    if (!targets || this.aborted) return
+    this.opts.onProgress?.({ done: targets.filter((s) => s.correctionSettled).length, total: targets.length })
   }
 
   /** 直前の確定済み区間のテキスト（補正の参考文脈） */

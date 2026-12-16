@@ -80,7 +80,7 @@ function sanitizeEntry(value: unknown): HistoryEntry | null {
   const v = value as Record<string, unknown>
   if (typeof v.id !== 'string' || !/^[\w-]{1,64}$/.test(v.id)) return null
   if (typeof v.at !== 'number' || !Number.isFinite(v.at)) return null
-  if (v.mode !== 'dictate' && v.mode !== 'edit' && v.mode !== 'fix') return null
+  if (v.mode !== 'dictate' && v.mode !== 'edit' && v.mode !== 'fix' && v.mode !== 'reply') return null
   if (typeof v.outcome !== 'string' || !OUTCOMES.has(v.outcome)) return null
   return {
     id: v.id,

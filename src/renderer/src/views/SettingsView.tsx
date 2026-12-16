@@ -9,6 +9,8 @@ import { isCoveredByDictionary, type LearnedCandidate, type LearningSummary } fr
 import { isValidAccelerator } from '../lib/accelerator'
 import { listAudioInputDevices, type AudioInputDevice } from '../lib/audio-devices'
 import { CategoryIcon, type CategoryIconName } from './settings/controls'
+import { AgentPanel } from './settings/AgentPanel'
+import { AppProfilesPanel } from './settings/AppProfilesPanel'
 import { CorrectionPanel } from './settings/CorrectionPanel'
 import {
   DictionaryPanel,
@@ -41,7 +43,9 @@ const CATEGORIES: ReadonlyArray<{ id: Category; label: string; macOnly?: boolean
   { id: 'speech', label: '音声認識' },
   { id: 'correction', label: 'AI補正' },
   { id: 'dictionary', label: '辞書' },
+  { id: 'apps', label: 'アプリ別', macOnly: true },
   { id: 'hotkey', label: 'ホットキー' },
+  { id: 'agent', label: 'Claude Code' },
   { id: 'permissions', label: '権限', macOnly: true }
 ]
 
@@ -219,6 +223,15 @@ export function SettingsView() {
       showHotkeyError('「直前の結果を声で直す」に、ほかのホットキーと同じキーは使えません')
       return
     }
+    const sendKey = config.sendHotkey.trim()
+    if (sendKey && !isValidAccelerator(sendKey)) {
+      showHotkeyError('「止めて送信」のホットキーが無効です（修飾キー＋通常キーの組み合わせが必要）')
+      return
+    }
+    if (sendKey && (sendKey === config.hotkey.trim() || sendKey === pasteLast || sendKey === fixKey)) {
+      showHotkeyError('「止めて送信」に、ほかのホットキーと同じキーは使えません')
+      return
+    }
     try {
       if (apiKeyInput.trim()) {
         await window.api.saveApiKey(apiKeyInput.trim())
@@ -249,7 +262,16 @@ export function SettingsView() {
         clipboardRefs: config.clipboardRefs,
         historyEnabled: config.historyEnabled,
         historyMax: config.historyMax,
-        pasteLastHotkey: pasteLast
+        pasteLastHotkey: pasteLast,
+        launchAtLogin: config.launchAtLogin,
+        restoreClipboard: config.restoreClipboard,
+        quickShortSegments: config.quickShortSegments,
+        appProfiles: config.appProfiles.map((p) => ({ ...p, name: p.name.trim(), instructions: p.instructions.trim() })),
+        sendHotkey: sendKey,
+        holdKey: config.holdKey,
+        agentBridge: config.agentBridge,
+        agentSpeak: config.agentSpeak,
+        agentReplySeconds: config.agentReplySeconds
       })
       setConfig(result.config)
       setSavedConfig(result.config)
@@ -274,19 +296,39 @@ export function SettingsView() {
         )
         return
       }
+      if (!result.sendHotkeyOk) {
+        showHotkeyError(
+          '「止めて送信」のホットキーを登録できませんでした（他アプリと競合の可能性）。前の設定に戻しました'
+        )
+        return
+      }
+      if (result.loginItemError) {
+        setCategory('general')
+        setMessage(`${result.loginItemError}（ほかの設定は保存しました）`, 'error')
+        return
+      }
       setMessage('保存しました', 'ok', RESULT_MESSAGE_MS)
     } catch (err) {
       setMessage(err instanceof Error ? err.message : '保存に失敗しました', 'error')
     }
   }
 
-  /** 辞書とプロジェクトのフォルダは、API キーと同じく利用者のデータなので残す */
+  /**
+   * 辞書・プロジェクトのフォルダ・アプリ別の設定は、API キーと同じく利用者のデータなので残す。
+   * ログイン時の起動も、OS に登録している状態なので変えない
+   */
   const onReset = (): void => {
     const defaults = getDefaultConfig(window.api.platform)
-    setConfig({ ...defaults, dictionary: config.dictionary, projectFolders: config.projectFolders })
+    setConfig({
+      ...defaults,
+      dictionary: config.dictionary,
+      projectFolders: config.projectFolders,
+      appProfiles: config.appProfiles,
+      launchAtLogin: config.launchAtLogin
+    })
     void refreshMacPermissions()
     setMessage(
-      'すべて初期値に戻しました（辞書・プロジェクトのフォルダ・API キーはそのまま。未保存）',
+      'すべて初期値に戻しました（辞書・プロジェクトのフォルダ・アプリ別の設定・ログイン時の起動・API キーはそのまま。未保存）',
       'info',
       RESULT_MESSAGE_MS
     )
@@ -360,7 +402,9 @@ export function SettingsView() {
             onClearLearning={() => void clearLearning()}
           />
         )}
+        {category === 'apps' && <AppProfilesPanel config={config} update={update} />}
         {category === 'hotkey' && <HotkeyPanel config={config} update={update} />}
+        {category === 'agent' && <AgentPanel config={config} update={update} savedConfig={savedConfig} />}
         {category === 'permissions' && (
           <PermissionsPanel
             perms={macPerms}

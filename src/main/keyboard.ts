@@ -33,26 +33,40 @@ export function warmUpKeyboard(): void {
 }
 
 export type ModifiedKey = 'C' | 'V' | 'Z'
+/** kotodama が送るキー。Enter は修飾キーなしの Return（停止と同時に送信。補強 8） */
+export type SentKey = ModifiedKey | 'Enter'
 
 /**
  * kotodama が送ったキーと時刻（直近 1 秒分）。キーの見張り（感動 C）が、自分で送ったキーを利用者の操作と数えないために使う。
  * 取り消し（Z）のすぐ後に貼り付け（V）を送るので、最後の 1 つだけでなく並べて持つ
  */
 const SENT_KEEP_MS = 1000
-let sent: { key: ModifiedKey; at: number }[] = []
+let sent: { key: SentKey; at: number }[] = []
+
+function recordSent(key: SentKey): void {
+  const now = Date.now()
+  sent = sent.filter((k) => now - k.at <= SENT_KEEP_MS)
+  sent.push({ key, at: now })
+}
 
 /** Cmd(macOS) / Ctrl(その他) と組み合わせてキーを押して離す。 */
 export async function pressWithModifier(key: ModifiedKey): Promise<void> {
   const { keyboard, Key } = await loadNut()
   const modifier = process.platform === 'darwin' ? Key.LeftCmd : Key.LeftControl
-  const now = Date.now()
-  sent = sent.filter((k) => now - k.at <= SENT_KEEP_MS)
-  sent.push({ key, at: now })
+  recordSent(key)
   await keyboard.pressKey(modifier, Key[key])
   await keyboard.releaseKey(modifier, Key[key])
 }
 
+/** Return（Enter）を押して離す。テンキーの Enter ではなく、ふつうの Return キー */
+export async function pressEnter(): Promise<void> {
+  const { keyboard, Key } = await loadNut()
+  recordSent('Enter')
+  await keyboard.pressKey(Key.Return)
+  await keyboard.releaseKey(Key.Return)
+}
+
 /** withinMs 以内に kotodama が送ったキーか */
-export function wasSentByKotodama(key: ModifiedKey, withinMs: number, now = Date.now()): boolean {
+export function wasSentByKotodama(key: SentKey, withinMs: number, now = Date.now()): boolean {
   return sent.some((k) => k.key === key && now - k.at >= 0 && now - k.at <= withinMs)
 }
