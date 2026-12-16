@@ -10,14 +10,16 @@
  *
  * 窓口の守り: 127.0.0.1 だけで待ち受ける / 合言葉（Authorization: Bearer）が合わなければ断る /
  * ブラウザから送られた要求（Origin あり）と、Host が 127.0.0.1・localhost でない要求（DNS rebinding）は断る / 本文は 1MB まで。
- * 合言葉と待ち受けるポートは userData/agent-bridge.json（本人だけ読める 0600）に置く。
+ * 合言葉と待ち受けるポートは userData/agent-bridge.json（本人だけ読める 0600）に置く。フックの設定例には合言葉を書き込まず、
+ * フックが実行のたびにこのファイルから読む（設定ファイルに合言葉を残さない。ファイルがなければ何もしない）。
  * ログには、返答や返事の中身を出さない（長さだけ）
  */
 import { execFile, type ChildProcess } from 'node:child_process'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { basename, join } from 'node:path'
+import { homedir } from 'node:os'
+import { basename, join, relative, sep } from 'node:path'
 import { app } from 'electron'
 import type { AgentBridgeStatus, AppConfig } from '@shared/ipc'
 import { isSessionActive } from './recording'
@@ -145,10 +147,32 @@ export function summarizeAssistantMessage(message: string): string {
   return chars.length > SUMMARY_MAX_CHARS ? `${chars.slice(0, SUMMARY_MAX_CHARS - 1).join('')}…` : chars.join('')
 }
 
-/** ~/.claude/settings.json に入れるフックの設定例 */
-export function buildHookSnippet(port: number, token: string): string {
+/** シェルの二重引用符の中に置けるようにする */
+function shellDoubleQuoted(text: string): string {
+  return text.replace(/[\\"$`]/g, (c) => `\\${c}`)
+}
+
+/** 合言葉のファイルの場所を、フックのシェルで書く形にする。ホームの下なら $HOME からの道（ユーザー名を設定例に出さない） */
+function tokenFileForShell(tokenFile: string, home: string): string {
+  const rel = relative(home, tokenFile)
+  if (home && rel && !rel.startsWith('..') && !rel.startsWith(sep) && !/^[A-Za-z]:/.test(rel)) {
+    return `"$HOME/${shellDoubleQuoted(rel.split(sep).join('/'))}"`
+  }
+  return `"${shellDoubleQuoted(tokenFile)}"`
+}
+
+/**
+ * ~/.claude/settings.json に入れるフックの設定例。合言葉は書き込まず、実行のたびに合言葉のファイルから合言葉とポートを読む。
+ * ファイルがない（窓口を一度も ON にしていない）・合言葉が読めないときは、curl も呼ばずに何も出さずに終わる
+ */
+export function buildHookSnippet(tokenFile: string, home: string = homedir()): string {
+  const read =
+    `f=${tokenFileForShell(tokenFile, home)}; ` +
+    `t=$(sed -n 's/.*"token": *"\\([0-9a-f]*\\)".*/\\1/p' "$f" 2>/dev/null); ` +
+    `p=$(sed -n 's/.*"port": *\\([0-9]*\\).*/\\1/p' "$f" 2>/dev/null); ` +
+    `[ -n "$t" ] || exit 0; `
   const curl = (path: string, maxSec: number, quiet: boolean): string =>
-    `curl -sf -m ${maxSec} -X POST -H 'Authorization: Bearer ${token}' -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:${port}${path}${quiet ? ' >/dev/null' : ''} || true`
+    `${read}curl -sf -m ${maxSec} -X POST -H "Authorization: Bearer $t" -H 'Content-Type: application/json' --data-binary @- "http://127.0.0.1:\${p:-${DEFAULT_AGENT_PORT}}${path}"${quiet ? ' >/dev/null' : ''} || true`
   return JSON.stringify(
     {
       hooks: {
@@ -383,7 +407,8 @@ export function agentBridgeStatus(): AgentBridgeStatus {
     running,
     port: listeningPort ?? bridge?.port ?? null,
     error: enabled ? startError : null,
-    snippet: running && bridge ? buildHookSnippet(bridge.port, bridge.token) : null
+    // 合言葉は入らないので、窓口が OFF でも出す（先にフックを入れておける）
+    snippet: buildHookSnippet(bridgeFilePath())
   }
 }
 

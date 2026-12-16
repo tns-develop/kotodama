@@ -611,19 +611,19 @@ npm run dev
 | 項目 | 実装内容 |
 | --- | --- |
 | **窓口** | 新規 [`agent-bridge.ts`](../src/main/agent-bridge.ts)。`127.0.0.1:47823` だけで待ち受ける HTTP。合言葉（48 桁の 16 進）とポートは `userData/agent-bridge.json`（0600）に置く。断る要求: `Authorization: Bearer <合言葉>` が合わない（比べるのは `timingSafeEqual`）、`Origin` がある（ブラウザのページから）、`Host` が `127.0.0.1:<port>`・`localhost:<port>` でない（DNS rebinding）、本文が 1MB を超える、JSON でない。ポートが使われていたら、設定画面に「ポート 47823 がほかのアプリに使われています」 |
-| **フック** | 04 の「`http` フックで 127.0.0.1 に送れるか」は確かめず、`command` フックで curl を呼ぶ形にした（設定画面の「Claude Code」に設定例を出し、「コピー」で入れられる）。Stop は `curl -sf -m 120 ... /claude/stop || true`（フックの timeout 130）、Notification は `-m 5 ... >/dev/null || true`。kotodama が起動していない・合言葉が合わないときは、何も出さずに終わる（Claude Code は普通に止まる） |
+| **フック** | 04 の「`http` フックで 127.0.0.1 に送れるか」は確かめず、`command` フックで curl を呼ぶ形にした（設定画面の「Claude Code」に設定例を出し、「コピー」で入れられる）。設定例に合言葉は書き込まない。フックが実行のたびに `agent-bridge.json` から合言葉とポートを `sed` で読み（ホームの下なら `$HOME/...` で書く）、`curl` に渡す。Stop は `curl -sf -m 120 ... /claude/stop || true`（フックの timeout 130）、Notification は `-m 5 ... >/dev/null || true`。ファイルがない（窓口を一度も ON にしていない）ときは curl も呼ばずに終わり、kotodama が起動していない・合言葉が合わないときも何も出さずに終わる（Claude Code は普通に止まる）。設定ファイルに合言葉が残らず、ポートを変えても入れ直さなくてよい |
 | **知らせ（Stop）** | `last_assistant_message` からマークダウン・コード・表・見出しを外し、1 文目を 80 文字までにして、macOS の `say -v Kyoko`（なければ既定の声。`execFile` で渡すのでシェルを通らない）で読み上げ、ピルに「Claude Code（プロジェクト名）」と文、返事の案内、残り秒数を出す。プロジェクト名は `cwd` の末尾。録音中に届いたら読み上げず、録音が終わってから出す。新しい知らせが来たら、前の知らせには `{}` を返す |
 | **返事** | 返事を待つ間に録音を始める（Control ダブルタップ・ホットキー・長押し、どれでもよい）と、`RecordingMode` が `reply` になる。選択は調べず、アプリ別の設定も使わない。AI 補正はディクテーションと同じ。止めると貼らずに `{"decision":"block","reason":"<返事>"}` をフックに返す。ピルは「Claude Code（kotodama）への返事を聞き取り中」→「Claude Code（kotodama）に返しました」。録音を始めたら読み上げを止める。履歴は `mode: 'reply'`（画面に「Claude Code に返事」） |
 | **返事の待ち方** | `AppConfig.agentReplySeconds`（15 / 25 / 45 秒、既定 25）。録音中は締切を止める。Esc・聞き取れなかったときは返事を返さず（欠けた返事で作業を続けさせない）、残りの時間（最短 8 秒）だけまた待つ。1 つの知らせは 110 秒で必ず `{}` を返す（curl の 120 秒より前）。そのとき録音中なら、返事はクリップボードに入れて「Claude Code が待つのをやめていました。返事はクリップボードに入れました」。Claude Code 側で止めた（curl が切れた）ときも知らせを消す |
 | **通知（Notification）** | 「許可待ちです」などを読み上げてピルに 6 秒出すだけ。答えない（許可の確認に声で答えない。04 のリスクのとおり）。返事を待っている知らせがあれば、そちらを出したままにする |
-| **設定** | 設定の「Claude Code」（新規 [`AgentPanel.tsx`](../src/renderer/src/views/settings/AgentPanel.tsx)）。`AppConfig.agentBridge`（既定 OFF）、`agentSpeak`（読み上げ。既定 ON）、`agentReplySeconds`。窓口の状態、フックの設定例（合言葉入り）と「コピー」、「試す」（Claude Code の代わりに知らせを出す。返事はピルに出すだけで、どこにも送らない） |
+| **設定** | 設定の「Claude Code」（新規 [`AgentPanel.tsx`](../src/renderer/src/views/settings/AgentPanel.tsx)）。`AppConfig.agentBridge`（既定 OFF）、`agentSpeak`（読み上げ。既定 ON）、`agentReplySeconds`。窓口の状態、フックの設定例と「コピー」（合言葉が入らないので、窓口が OFF でも出す）、「試す」（Claude Code の代わりに知らせを出す。返事はピルに出すだけで、どこにも送らない） |
 | **ログ** | 返答や返事の中身は出さない（長さだけ）。`agent bridge: prompt #N (31 chars), waiting 25s for a reply` / `replying to prompt #N (12 chars)` / `prompt #N timeout` など |
 
 **確かめたこと**
 
 - `npm run typecheck` と `npm run build` が通る
 - 窓口を本物の HTTP で動かした（新しい部分の 97 項目の一部）: 合言葉・Origin・Host・大きすぎる本文・JSON でない要求を断る、知らせ → 返事で `block` と `reason` が返る、返事がなければ締切で `{}`、新しい知らせで前の知らせに `{}`、curl が切れたら知らせを消す、録音中の締切の止め方と、やめたときの待ち直し、通知は答えないこと、要約（マークダウン・見出し・コード・長い文）、合言葉のファイルが 0600
-- 設定例のコマンドそのものを `/bin/sh` で動かした（6 項目）: 返事があれば `{"decision":"block",...}` を出す、返事がなければ `{}`、Notification は何も出さない、合言葉が違う・kotodama が止まっているときは何も出さずに 0 で終わる、返事の中の `"`・`$HOME`・バッククォートがそのまま渡る
+- 設定例のコマンドそのものをシェルで動かした（6 項目と、偽の `HOME` で 12 項目）: 返事があれば `{"decision":"block",...}` を出す（bash と sh）、返事がなければ `{}`、Notification は何も出さない、合言葉が違う・kotodama が止まっている・合言葉のファイルがないときは何も出さずに 0 で終わる、返事の中の `"`・`$HOME`・バッククォートがそのまま渡る、1 行に詰めた JSON でも読める、ホームの外の変わった名前のフォルダ（`"`・`$`・バッククォート入り）でも読める
 - 録音の流れを偽の接続で: 返事の録音は貼らずに返す、選択を調べない、聞き取れなかったら返さず待ち直す、待つのをやめられていたらクリップボードへ、接続が切れたら返さずにエラー表示のあとで知らせを出し直す、知らせがなければふつうに貼る
 - ピル（知らせ・残り秒数・返事の聞き取り中・返した）と設定の「Claude Code」（ON・OFF・ポートのエラー）を画面写しで見た。`say -v '?'` に Kyoko があることを確かめた（音は鳴らしていない）
 
@@ -633,7 +633,7 @@ npm run dev
 - 返事を待つ間（最大 25 秒）、Claude Code が動いたままに見えることが邪魔にならないか
 - 要約が 1 文目で足りるか（長い返答・表から始まる返答・英語の返答）。Kyoko の読み上げが聞き取りやすいか
 - 続けて返事をしたときの動き（Claude Code の `stop_hook_active` が付いた 2 回目以降の Stop でも、また知らせる作り。止めたければ返事をしない）
-- ポート 47823 がほかのアプリとぶつからないか（変えるときは `agent-bridge.json` の `port` を書き換えて kotodama を再起動し、設定例をコピーし直す）
+- ポート 47823 がほかのアプリとぶつからないか（変えるときは `agent-bridge.json` の `port` を書き換えて kotodama を再起動する。フックは実行のたびにポートを読むので、入れ直さなくてよい）
 
 ### UX
 

@@ -76,13 +76,13 @@ export function AgentPanel({ config, update, savedConfig }: AgentPanelProps) {
 
       <SettingGroup
         title="Claude Code のフックの設定"
-        note="~/.claude/settings.json（またはプロジェクトの .claude/settings.json）の hooks に入れてください。合言葉が入っているので、人に見せないでください。kotodama が起動していないときは、何もせずに終わります。"
+        note="~/.claude/settings.json（またはプロジェクトの .claude/settings.local.json）の hooks に入れてください。合言葉は書き込まず、実行のたびに kotodama の合言葉のファイルから読みます。窓口が OFF のとき・kotodama が起動していないときは、何もせずに終わります。"
       >
         <SettingRow as="div" label="設定例" badge={badge} stacked>
           {status?.snippet ? (
             <pre className="agent-snippet">{status.snippet}</pre>
           ) : (
-            <small className="setting-desc">「知らせを受ける」を ON にして保存すると出ます。</small>
+            <small className="setting-desc">読み込み中…</small>
           )}
           <button type="button" className="btn" disabled={!status?.snippet} onClick={() => void copy()}>
             {copied ? 'コピーしました' : 'コピー'}
