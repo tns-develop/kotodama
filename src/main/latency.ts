@@ -21,6 +21,8 @@ export type SessionOutcome = 'ok' | 'partial' | 'copied' | 'empty' | 'cancel' | 
 
 /** 計測ログに残すエラー文の長さの上限 */
 const ERROR_MAX_CHARS = 200
+/** 書く前の調べもの（waitFor）を待つ上限。過ぎたら、その項目なしで書く */
+const PENDING_WAIT_MS = 2000
 
 type CorrectionOutcome = 'ok' | 'cut' | 'failed'
 
@@ -58,6 +60,7 @@ export class LatencyTrace {
   private readonly corrections: CorrectionRecord[] = []
   private readonly meta: LatencyMeta = {}
   private reported = false
+  private readonly pending: Promise<unknown>[] = []
 
   /** 録音停止の時刻（T0）。以降の相対時刻の基準になる */
   markStop(): void {
@@ -99,13 +102,38 @@ export class LatencyTrace {
   }
 
   /**
+   * 書く前に済ませたい調べもの（終わったら setMeta する。前面の様子など）。report はこれを最大 2 秒待ってから書く。
+   * セッションの後始末は待たせない
+   */
+  waitFor(task: Promise<unknown>): void {
+    if (this.reported) return
+    this.pending.push(task.catch(() => undefined))
+  }
+
+  /**
    * 1 行ログを出し、JSONL へ追記する。二重呼び出しでは何もしない。
-   * 停止前に終わったセッション（中断・録音中のエラー）は、停止からの時刻が空になる
+   * 停止前に終わったセッション（中断・録音中のエラー）は、停止からの時刻が空になる。
+   * waitFor の調べものがあれば、終わるのを待ってから書く（at は待つ前の時刻）
    */
   report(outcome: SessionOutcome = 'ok', error?: string): void {
     if (this.reported) return
     this.reported = true
+    const at = localIsoString()
+    if (!this.pending.length) {
+      this.write(outcome, error, at)
+      return
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const limit = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, PENDING_WAIT_MS)
+    })
+    void Promise.race([Promise.all(this.pending), limit]).then(() => {
+      clearTimeout(timer)
+      this.write(outcome, error, at)
+    })
+  }
 
+  private write(outcome: SessionOutcome, error: string | undefined, at: string): void {
     const marks: Partial<Record<LatencyMark, number>> = {}
     for (const [name, at] of this.marks) marks[name] = this.rel(at)
 
@@ -122,7 +150,7 @@ export class LatencyTrace {
     // API キーらしい文字列は伏せる（「Incorrect API key provided: sk-...」が入ることがある）
     const errorText = error ? error.replace(/sk-[\w*-]+/g, 'sk-…').slice(0, ERROR_MAX_CHARS) : undefined
     const entry = {
-      at: localIsoString(),
+      at,
       outcome,
       error: errorText,
       total: marks.paste,

@@ -59,6 +59,7 @@ import { ClipboardWatcher } from './clipboard-watch'
 import { learnFromSession } from './term-learning'
 import { resolveProject, type ProjectResolution } from './project-terms'
 import { getFrontApp, type FrontApp } from './front-app'
+import { focusLabel, focusProbeError, probeFocus, sameFocus, type FocusProbe } from './focus-probe'
 import { addHistory } from './history'
 import { AudioKeeper, maskSecrets } from './recovery'
 import type { ProjectFilesPrompt } from './post-process'
@@ -125,6 +126,8 @@ interface SessionRecord {
   mode: RecordingMode
   /** 録音を始めたときに前面にあったアプリ */
   app: Promise<FrontApp | null>
+  /** 録音を始めたときの前面の様子（計測ログ用。貼った直後と比べる） */
+  focus: Promise<FocusProbe | null>
   /** 当てはめたアプリ別の設定（補強 9） */
   profile: AppProfile | null
   /** 返事の相手（reply のとき。感動 B） */
@@ -519,6 +522,8 @@ async function startRecording(fixOriginal: string | null = null, hold: HoldPress
   // 前面のアプリ。履歴に出す名前（補強 4）・プロジェクト選び（感動 D）・アプリ別の設定（補強 9）に使う。開始を待たせないよう並行して調べる
   const frontApp = getFrontApp().catch(() => null)
   void frontApp.then(noteFrontApp)
+  // 前面のウィンドウとフォーカスのある部品（計測ログ用）。選択の検出（Cmd+C）より前の、録音を始めた時点の様子
+  const focusAtStart = probeFocus(frontApp)
   // 返事を待っている Claude Code の知らせがあれば、この録音は返事にする（感動 B）。直すモードは直すほうを優先する
   const reply = fixOriginal ? null : claimReply()
   // 前面のエディタで開いているプロジェクトのファイル名を AI 補正に渡す（感動 D）。
@@ -568,6 +573,7 @@ async function startRecording(fixOriginal: string | null = null, hold: HoldPress
     at: Date.now(),
     mode: sessionMode,
     app: frontApp,
+    focus: focusAtStart,
     profile,
     reply,
     clipboardBefore,
@@ -616,6 +622,7 @@ async function startRecording(fixOriginal: string | null = null, hold: HoldPress
     profile: profile ? true : undefined,
     trigger: hold ? 'hold' : undefined
   })
+  sessionTrace.waitFor(focusAtStart.then((probe) => sessionTrace.setMeta({ focusStart: focusLabel(probe) })))
   // 音声編集には渡さない（04 の案どおり、表記補正だけ）
   const sessionProject: Promise<ProjectFilesPrompt | null> | null =
     correct && projectLookup
@@ -796,6 +803,9 @@ async function stopRecording(options: { send?: boolean } = {}): Promise<void> {
   // recording を先に false にして onClose の二重後始末を防ぐ
   recording = false
   trace?.markStop()
+  // 止めた時点の前面の様子（計測ログ用）。フォーカスが話している間に動いたか、止めてから貼るまでに動いたかを分ける
+  const stopTrace = trace
+  stopTrace?.waitFor(probeFocus().then((probe) => stopTrace.setMeta({ focusStop: focusLabel(probe) })))
   setState('finalizing')
   // worker はマイクを止めた後に audio:end を返す。届いたら（または保険タイマーで）後半へ進む
   sendToggle(false)
@@ -873,6 +883,26 @@ async function sendEnterIfAllowed(profile: AppProfile | null): Promise<SendResul
     return 'failed'
   }
   return 'sent'
+}
+
+/**
+ * 貼った直後の前面の様子を計測ログに残し、録音を始めたときと比べる（focusMoved）。
+ * 貼ったのに何も入らないとき、フォーカスがどこへ動いていたかを見るため。貼り付けと後始末は待たせない
+ */
+function noteFocusAfterPaste(sessionTrace: LatencyTrace, record: SessionRecord): void {
+  const atPaste = probeFocus()
+  sessionTrace.waitFor(
+    Promise.all([record.focus, atPaste]).then(([start, paste]) => {
+      const same = sameFocus(start, paste)
+      // 調べられなかったときは、Windows の PowerShell が止まった理由も残す（配布ビルドではログを見られないため）
+      const failed = [start, paste].some((probe) => probe !== null && !probe.ok)
+      sessionTrace.setMeta({
+        focusPaste: focusLabel(paste),
+        focusMoved: same === undefined ? undefined : !same,
+        focusError: failed ? focusProbeError() : undefined
+      })
+    })
+  )
 }
 
 /** 送らなかったときに、止めた後のピルに出す文 */
@@ -1034,6 +1064,7 @@ async function finishSession(
     return
   }
   sessionTrace.mark('paste')
+  noteFocusAfterPaste(sessionTrace, record)
   sessionTrace.setMeta({ chars: text.length })
   // 貼った文を、声で直す相手にする（感動 C）。選択範囲の書き換え・貼れなかった文は、直せるが取り消しでは置き換えない
   rememberResult(text, delivered === 'copied' ? 'not-pasted' : editOriginal ? 'selection-edit' : null)
@@ -1161,6 +1192,7 @@ async function finishFix(
     return
   }
   sessionTrace.mark('paste')
+  noteFocusAfterPaste(sessionTrace, record)
   // どれだけ置き換えられたか、置き換えなかった理由は何が多いかを見る
   sessionTrace.setMeta({ chars: fixed.length, fixReplaced: delivery.replaced, fixBlocked: delivery.block })
   const reason = delivery.reason ? `${delivery.reason}、置き換えませんでした` : null

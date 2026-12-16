@@ -635,6 +635,38 @@ npm run dev
 - 続けて返事をしたときの動き（Claude Code の `stop_hook_active` が付いた 2 回目以降の Stop でも、また知らせる作り。止めたければ返事をしない）
 - ポート 47823 がほかのアプリとぶつからないか（変えるときは `agent-bridge.json` の `port` を書き換えて kotodama を再起動する。フックは実行のたびにポートを読むので、入れ直さなくてよい）
 
+### 前面の様子を計測ログに残す（Windows で貼っても入らない件の調べ。2026-12-16 実装済み・実機確認待ち）
+
+Windows の端末で「声で入力したのに、どこにも入らない」ことがあった。`latency.jsonl` では毎回 `outcome: ok`（Ctrl+V は送っている）だったので、録音の前後でフォーカスがどこにあったかを残し、いつ・どこへ動いたかを見られるようにする。
+
+| 項目 | 実装内容 |
+| --- | --- |
+| **調べる時点** | 録音を始めたとき（選択の検出の Cmd+C・Ctrl+C より前）、止めたとき、貼った直後（通常の貼り付けと、声で直すときの貼り付け）。新規 [`focus-probe.ts`](../src/main/focus-probe.ts) の `probeFocus()`。録音と貼り付けは待たせず、[`LatencyTrace.waitFor()`](../src/main/latency.ts) で計測ログを書く前に待つ（最大 2 秒。過ぎたらその項目なしで書く。`at` は待つ前の時刻） |
+| **計測ログの項目** | `focusStart` / `focusStop` / `focusPaste`。`focusMoved` は、始めたときと貼った直後で前面のウィンドウ（Windows ではフォーカスのある部品も）が違えば `true`、同じなら `false`、比べられなければ書かない。調べられなかったときは `?理由`: `?starting`（Windows の PowerShell を用意している途中）、`?unavailable`（起動できない）、`?timeout`（1 秒で答えがない）、`?helper-stopped`、`?query-failed`、`?unknown`（macOS で前面のアプリが分からない）。始めたときか貼った直後を調べられなかった回は、`focusError` に Windows の PowerShell が止まった理由（PowerShell のエラーの末尾。200 文字まで）を残す（Windows の配布ビルドではログを見られないため） |
+| **Windows** | 書式は `プロセス名:前面のウィンドウのクラス名>フォーカスのある部品のクラス名`。メニューを開いていれば末尾に ` menu`。例: VS Code なら `Code:Chrome_WidgetWin_1>Chrome_RenderWidgetHostHWND`。部品がなければ `>-`、前面のウィンドウがなければ `(none)`。PowerShell（`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`、窓なし、`-EncodedCommand`）を 1 つ常駐させ、C# で `GetForegroundWindow`・`GetWindowThreadProcessId`・`GetGUIThreadInfo`・`GetClassName` を呼ぶ。1 行（問い合わせの番号）を受けるたびに「番号<TAB>結果」を 1 行返す。起動の 4 秒後に用意を始める（C# の組み立てに数秒かかる）。用意できる前に調べたときは `?starting`（遅れて調べた結果は、いつの様子か分からないので残さない）。落ちたら、次に調べるときに起動し直す（3 回まで）。kotodama が終わると標準入力が閉じて終わる |
+| **macOS** | 前面のアプリのバンドル ID（lsappinfo。録音を始めたときは、履歴用に調べた結果を使う）。pid で比べる。アプリの中の部品は見ない |
+| **読まないもの** | ウィンドウ名（ファイル名や文書の名前が入る）。UI Automation・AX でアプリの中の部品を読むこと（Chromium 系のアプリが読み上げ向けの処理を始めることがあるため） |
+
+**読み方**
+
+- 何も入らなかった回で、`focusStart` と `focusPaste` が同じ VS Code（`focusMoved: false`）: VS Code の中でフォーカスが動いた（差分を開いた・確認を出したなど）。VS Code の中は部品のクラスがどこでも同じなので、これ以上は見分けられない
+- `focusPaste` が `Kotodama:...`: kotodama 自身が前に出ていた（トレイのメニューを開いたあとなど）
+- 末尾に ` menu`: 貼った時点でメニューを開いていた（Alt でアプリのメニューにフォーカスが移ったなど）
+- `focusStop` と比べると、話している間に動いたか、止めてから貼るまでに動いたかが分かる
+
+**確かめたこと**
+
+- `npm run typecheck` と `npm run build` が通る
+- PowerShell の代わりに同じ受け答えをする偽物で、Node 側を 31 項目: 用意できる前は `?starting`、powershell.exe を絶対パスで窓なしに起動、`-EncodedCommand` の台本が戻せて C# の `"\t"` と here-string の閉じが崩れていない、答えの読み取り（VS Code・メニュー・部品なし・前面なし・失敗）、1 秒の時間切れ、同時の問い合わせを番号で取り違えない、落ちたら `?helper-stopped` で次に起動し直す、起動の失敗は 3 回までで理由（PowerShell のエラーの末尾）を `focusProbeError()` で返す、終了時に自分で止めたときは理由を残さず、起動し直さない、macOS は渡した前面のアプリを使う、Linux は項目を書かない
+- `LatencyTrace` の待ち方: 待つものがなければすぐ書く、調べものが終わってから項目つきで書く（`at` は待つ前の時刻）、終わらなければ 2 秒で見切る、失敗した調べもの・二重の `report` でも 1 行だけ書く
+
+**未確認**
+
+- Windows の実機で、PowerShell が起動して C# が組み立てられるか（手元に C# の組み立てがなく、試していない）。会社の端末などで PowerShell や `Add-Type` が止められていると `?unavailable` になる（計測ログの `focusError` に PowerShell のエラーの末尾が残る）
+- 常駐する PowerShell のメモリ（数十 MB の見込み）と、起動時の組み立ての重さ
+- 管理者として動くアプリが前面のとき、プロセス名が取れるか（取れなければ `?:` になる）
+- macOS の実機の録音（動いている Kotodama を止めないため、試していない）
+
 ### UX
 
 - **delta プレビューの精度**: 現状は delta を連結表示。確定前テキストの扱い（差分更新 vs 全文置換）は API イベント次第で要調整

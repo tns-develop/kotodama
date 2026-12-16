@@ -17,6 +17,7 @@ import { applyRuntimeConfig, registerIpcHandlers } from './ipc-handlers'
 import { shutdownAgentBridge } from './agent-bridge'
 import { runMacPermissionOnboarding, startPermissionWatcher } from './permissions'
 import { warmUpKeyboard } from './keyboard'
+import { stopFocusProbe, warmUpFocusProbe } from './focus-probe'
 
 // メインの ws / fetch は Node 既定 CA のみを見る。社内プロキシ等は system にあるので default と合成する。
 setDefaultCACertificates([
@@ -124,6 +125,8 @@ if (!gotTheLock) {
     applyRuntimeConfig(config)
     // 起動直後の処理と競合しないよう少し遅らせて、貼り付け用の nut.js を先読みする
     setTimeout(warmUpKeyboard, 2000)
+    // Windows で前面の様子を調べる PowerShell を、最初の録音までに用意しておく（計測ログ用。起動に数秒かかる）
+    setTimeout(warmUpFocusProbe, 4000)
     if (app.isPackaged) {
       void runMacPermissionOnboarding()
       startPermissionWatcher(() => applyKeyHook(loadConfig()))
@@ -141,6 +144,7 @@ if (!gotTheLock) {
     globalShortcut.unregisterAll()
     stopKeyHook()
     shutdownAgentBridge()
+    stopFocusProbe()
     closeSession()
   })
 }
