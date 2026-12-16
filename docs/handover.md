@@ -71,8 +71,8 @@ src/
 │   ├── selection.ts      # 選択テキスト検出（音声編集モード判定）
 │   ├── voice-edit.ts     # 選択テキストの書き換え・直前に貼った文の直し (gpt-5.4-nano)
 │   ├── voice-fix.ts      # 貼ったあとに声で直す（感動 C の試作）。貼った文を覚え、貼ったあとの操作を見て、取り消してから貼り直す
-│   ├── global-keys.ts    # uiohook。Control ダブルタップ・Control 1 回（声で直す）・貼ったあとのキーとクリックの知らせ
-│   ├── hotkeys.ts / key-match.ts  # ホットキー 3 つの登録 / ホットキーの書き方と見えた打鍵の照らし合わせ
+│   ├── global-keys.ts    # uiohook。Control ダブルタップ・Control 1 回（声で直す）・長押し録音・止めるときの Shift・貼ったあとのキーとクリックの知らせ
+│   ├── hotkeys.ts / key-match.ts  # ホットキー 4 つ（録音・最後の結果・声で直す・止めて送信）と長押しの登録 / ホットキーの書き方と見えた打鍵の照らし合わせ
 │   ├── chat.ts           # Chat Completions 共通呼び出し (post-process / voice-edit)
 │   ├── term-learning.ts  # 使うほど言葉を覚える（補正の前後の差から直し方を記録し、辞書の候補にする）
 │   ├── front-app.ts      # 前面のアプリ（lsappinfo）とウィンドウ名（AX を JXA から）。macOS だけ
@@ -81,6 +81,11 @@ src/
 │   ├── history.ts        # 結果の履歴と失敗した録音の音声（safeStorage で暗号化して userData に残す）
 │   ├── history-actions.ts  # 履歴から貼る・コピー・文字起こしし直す（トレイ・ホットキー・履歴の画面から）
 │   ├── recovery.ts       # 録音中の音声を持つ、WAV にして gpt-transcribe で文字起こしし直す
+│   ├── clipboard-snapshot.ts  # クリップボードを全形式で控えて戻す（補強 5）
+│   ├── audio-level.ts    # 入力の音量をピルのメーター用に計る（補強 6）
+│   ├── app-profiles.ts   # アプリ別の設定を録音に当てはめる・最近録音したアプリ（補強 9。macOS だけ）
+│   ├── login-item.ts     # ログイン時に起動（補強 11。配布ビルドだけ）
+│   ├── agent-bridge.ts   # Claude Code のフックの窓口（127.0.0.1）・読み上げ・返事を返す（感動 B の試作）
 │   ├── store.ts          # safeStorage (APIキー), config.json
 │   └── permissions.ts    # マイク / アクセシビリティ案内
 ├── preload/index.ts      # contextBridge → window.api
@@ -99,6 +104,7 @@ src/
     ├── dictionary.ts     # 用語辞書の型・上限・検査
     ├── learning.ts       # 覚えた言葉の候補の型と、候補を辞書に入れる処理
     ├── project.ts        # プロジェクトのフォルダの検査・上限
+    ├── profiles.ts       # アプリ別の設定の型・上限・検査
     └── history.ts        # 履歴の型・件数の選択肢
 ```
 
@@ -191,6 +197,14 @@ npm run dev
 [kotodama] retranscribed: 4.2s of audio, 31 chars in 2140ms  # 残した音声を文字起こしし直した
 [kotodama] voice fix mode: 18 chars to fix             # 貼った文を声で直す録音を始めた（感動 C）
 [kotodama] voice fix: replaced the last result (19 chars)  # 取り消してから直した文を貼った（置き換えなかったときはピルに理由）
+[kotodama] app profile: Slack                          # アプリ別の設定を当てはめた（補強 9）
+[kotodama] send: pressed Enter after the paste         # 止めて送信（補強 8）。送らなかった理由は latency の send=
+[kotodama] hold: cancelled before it was confirmed     # 長押しを確定前に離した・ほかのキーを押した（補強 10）
+[kotodama] clipboard restore skipped: the clipboard changed after the paste  # 貼ったあとに戻す前に、ほかの中身がコピーされた（補強 5）
+[kotodama] agent bridge: listening on 127.0.0.1:47823  # Claude Code の窓口を開いた（感動 B）
+[kotodama] agent bridge: prompt #3 (31 chars), waiting 25s for a reply
+[kotodama] reply mode: the result goes to the waiting Claude Code hook
+[kotodama] agent bridge: replying to prompt #3 (12 chars)  # 返事を返した。返さなければ prompt #3 timeout
 ```
 
 - **committing が出ない** → main が古い / 停止前に API 側エラーで切断
@@ -556,10 +570,75 @@ npm run dev
 - 「やっぱり 4 時」「もっと短く」「英語にして」で、AI が期待どおりに直すか。一部の訂正で、関係ない所まで変えないか
 - Control 1 回が自然か。ゆっくりした 2 回押し（0.4 秒より間が空く）で、直す録音が始まってすぐ止まることがある
 
+### 小さな改善と止め方の追加（補強 5〜11。2026-12-16 実装済み・実機確認待ち）
+
+[usability-roadmap](./usability-roadmap/README.md) の補強 5〜11（[03-proposals.md](./usability-roadmap/03-proposals.md)）。03 の変更内容は全部入れた。03 と変えたところは各行に書いた。
+
+| 項目 | 実装内容 |
+| --- | --- |
+| **5. クリップボードを控えて戻す** | 新規 [`clipboard-snapshot.ts`](../src/main/clipboard-snapshot.ts)。文字・HTML・RTF・画像・ブックマークを控える（画像は `image/` の形式があるときだけ読む）。[`selection.ts`](../src/main/selection.ts) の `captureSelectionIfAny()` は、Cmd+C の前に控え、選択がなければ全形式を戻す（これまでは文字だけ戻していたので、画像が消えていた）。音声編集を Esc・エラーで終えたときも、クリップボードに選択の文が残っていれば控えた中身に戻す |
+| **5. 貼ったあとに戻す** | `AppConfig.restoreClipboard`（既定 OFF。設定の「一般」→「クリップボード」）。ON なら [`text-injector.ts`](../src/main/text-injector.ts) の `injectText()` が貼る前に控え、0.7 秒後に戻す。戻す前にほかの中身がコピーされていたら（貼った文でなくなっていたら）戻さない。音声編集では、選択を調べる前の中身に戻す。次の貼り付け・録音の開始の前に、待っている戻しを先に済ませる（録音中のコピーの見張りが、戻した中身を拾わないように）。Finder でコピーしたファイルとアプリ独自の形式は戻せない（Electron の `clipboard.write` が扱えない。ファイルは名前の文字に戻る） |
+| **6. ピルの表示** | [`OverlayView.tsx`](../src/renderer/src/views/OverlayView.tsx)・[`styles.css`](../src/renderer/src/styles.css)。途中の文は 4 行を超えたら末尾を見せる（下端に寄せ、上端を薄くする）。90 文字を超えたら文字を少し小さくする。聞き取り中は経過時間（0:12）と音量のメーター（5 本）。停止後は「補正中 1/3」（待つ区切りの数。待たない区切りは数えない） |
+| **6. 音量** | 新規 [`audio-level.ts`](../src/main/audio-level.ts)。03 は `vad.ts` の値を使う案だったが、vad.ts は無音の区切りを決める専用なので、PCM から RMS を別に計る。-60〜-10 dB を 0〜1 にし、100ms ごとの最大を送る。ピルにだけ送る（`windows.ts` の `sendToOverlay()`、IPC `recording:level`）。進み具合は IPC `recording:progress` |
+| **7. 短い発話は補正を待たない** | [`transcript-pipeline.ts`](../src/main/transcript-pipeline.ts) の `isQuickSegment()`。15 文字以下で、カタカナ（半角・長音を含む）・英字・数字（全角を含む）を含まない区切りは、停止後に補正を待たず、辞書の置換だけで貼る。補正が先に終わっていれば補正後の文を使う。整える強さが「表記だけ」以外なら、フィラー（えーと など）を含む区切りも待つ。`AppConfig.quickShortSegments`（既定 ON。設定の「AI補正」）。`latency.jsonl` に `quickSkipped`（待たなかった区切りの数） |
+| **8. 止めて送信** | 止めるときに Shift を押していれば（Control 1 回で止める・長押しのキーを離す）、または「止めて送信」のホットキー（`AppConfig.sendHotkey`、既定は空。待機中に押すと録音を始める）で止めると、貼ったあと 120ms 待って Enter（[`keyboard.ts`](../src/main/keyboard.ts) の `pressEnter()`、nut.js の `Key.Return`）を送る。送るのは「アプリ別」で「止めて送信を許す」を ON にしたアプリだけで、送る直前に前面のアプリがまだそのアプリかを確かめる。聞き取れなかった部分がある・貼れなかった・音声編集のときは送らない。送らなかった理由はピルに出す（3.5 秒）。送ったあとは声で直す（感動 C）の置き換えをしない。`latency.jsonl` に `send`（`sent` / `not-allowed` / `app-changed` / `incomplete` など）。前面のアプリが分かるのは macOS だけなので、ホットキーの欄も macOS だけ出す |
+| **9. アプリ別の設定** | 新規 [`shared/profiles.ts`](../src/shared/profiles.ts)・[`app-profiles.ts`](../src/main/app-profiles.ts)、設定の「アプリ別」（新規 [`AppProfilesPanel.tsx`](../src/renderer/src/views/settings/AppProfilesPanel.tsx)。macOS だけ）。バンドル ID ごとに、名前・整える強さ・言語・AI 補正に足す指示（500 文字まで）・止めて送信を許すか。30 件まで。録音を始めたときの前面のアプリで選び（300ms 待って分からなければふだんの設定）、そのセッションの設定だけ書き換える。指示は「（Slack で使うとき）口語のまま」の形でふだんの指示の前に足し、AI 補正と音声編集に渡す。追加は「最近録音したアプリから」（kotodama を起動してから録音したアプリ。メモリだけ、12 件）か、バンドル ID を打つ。ピルにアプリ名のチップ。`latency.jsonl` に `profile` |
+| **10. 長押し録音** | [`global-keys.ts`](../src/main/global-keys.ts) の `setHoldKey()`。`AppConfig.holdKey`（右 Option / 右 Command。既定は使わない。macOS だけ。設定の「ホットキー」）。押した時点でマイクの起動と接続を始め、0.3 秒押し続けたら確定してピルを出す。離したら止める。確定前に離した・ほかのキーを押した（Option+文字など）ときは、マイクを止めて何も残さない（計測ログにも履歴にも）。確定前は、ピル・状態・選択の検出・Esc の登録・読み上げの停止・前の文を古くする処理をしない。選択範囲の書き換えには使えない（押しているキーが Cmd+C に混ざるため、選択を調べない）。API キーがない・マイクの許可がないときのエラーは、確定してから出す（Option+文字のたびに出さない）。キーの押しっぱなしの繰り返しは数えない |
+| **11. ログイン時に起動** | 新規 [`login-item.ts`](../src/main/login-item.ts)。`AppConfig.launchAtLogin`（既定 OFF。設定の「一般」→「起動」）。配布ビルドの macOS・Windows だけ `app.setLoginItemSettings({ openAtLogin })` を呼ぶ（開発中に登録すると Electron 本体が入るので登録しない）。設定画面には OS 側の状態を出す（システム設定で外したら OFF に見える）。保存したとき、OS 側と違うときだけ呼ぶ。macOS で許可待ち（`requires-approval`）なら案内を出す。登録できなければ保存時にエラー |
+
+**確かめたこと**
+
+- `npm run typecheck` と `npm run build` が通る
+- 新しい部分を関数とスタブで 97 項目: 短い区切りの判定（カタカナ・英字・数字・フィラー・強さ）と待ち方・進み具合、音量の計算と間引き、アプリ別の設定の検査（重複・長さ・件数）と当てはめ、クリップボードの控えと戻し（文字・HTML・RTF・画像を持つ偽のクリップボードで。戻す前に書き換えられたら戻さない・次の貼り付けの前に先に戻す）、選択の検出で全形式を戻す、ログイン項目（開発中は登録しない・許可待ち・登録できない）、設定の検査、ホットキー 4 つの登録と重なり
+- キーの見張りを偽の uiohook で 15 項目: 止めるときの Shift、長押しの確定・取り消し（短く押した・ほかのキー）・繰り返し・右 Command・フックを止めたときの後始末
+- 録音の流れを偽の接続で 58 項目: アプリ別の設定（強さ・言語・指示・チップ・計測）、止めて送信（許したアプリだけ・前面が変わった・聞き取れなかった・貼れなかった・Enter の失敗・ピルの文）、長押し（確定前は何も出さない・取り消しで何も残さない・開始の途中で離した・確定してから貼る・Shift で送信・ほかの録音中は無視・API キーがないときは確定してからエラー）、音量はピルにだけ送る、クリップボードを戻す相手（音声編集は選択を調べる前の中身・Esc で戻す・ほかのコピーがあれば戻さない・録音の開始で先に戻す）。前からの試験（録音 35・直すモード 27・失敗からの回復 19・声で直す 54・Windows 5・履歴の操作 23・履歴の保存 30・区切りの管理 30 項目）も通る
+- ピル（長い文の末尾・メーター・経過時間・補正中 1/3・チップ・送らなかった理由）と設定の「一般」「AI補正」「アプリ別」（候補から追加・重複のエラー・打って追加・外す）「ホットキー」（同じキーのエラー）を画面写しで見た。保存した値も確かめた
+
+**未確認**
+
+- 03 の完了条件（5）: 画像をコピー → 選択なしで録音して Esc → 画像がクリップボードに残っているか。本物のクリップボードで、HTML・画像を戻せるか。0.7 秒で、貼り付けに戻した中身が入らないか（重いアプリ）
+- 03 の完了条件（6）: 30 秒話し続けても最新の言葉が見えるか。マイクを指でふさぐとメーターが止まるか
+- 7: 短い文で同音異義語の誤りが目立たないか（既定 ON にしたので、気になれば OFF）。待ち時間がどれだけ縮むか（`quickSkipped` で分けて比べる）
+- 8: 貼った直後（120ms 後）の Enter で、貼り付けの反映前に送られないか（Slack・Claude Code の VS Code 拡張・Chrome）。Shift を押したまま止めるのが自然か
+- 9: 本物のアプリのバンドル ID で当てはまるか。指示の効き方
+- 10: 右 Option・右 Command が uiohook で左右を区別して届くか（keycode 3640・3676）。日本語キーボードの「かな」「英数」とぶつからないか。押した時点で接続を始めるので、Option+文字を打つたびに STT の接続を張っては閉じる（料金は音声の分だけの見込み）
+- 11: 自己署名・ad-hoc 署名のビルドで、macOS のログイン項目に登録できるか。Windows でも登録されるか
+
+### Claude Code の知らせに声で返事する（感動 B の試作。2026-12-16 実装済み・実機確認待ち）
+
+[usability-roadmap](./usability-roadmap/README.md) の感動 B（[04-delight-ideas.md](./usability-roadmap/04-delight-ideas.md)）。Claude Code の作業が終わると、kotodama が最後の返答の 1 文目を読み上げ、ピルに出す。返事を待つ間（既定 25 秒）に録音を始めると、その録音は貼らずに Claude Code に返り、Claude Code が作業を続ける。返事しなければ、そのまま終わる。既定 OFF。
+
+| 項目 | 実装内容 |
+| --- | --- |
+| **窓口** | 新規 [`agent-bridge.ts`](../src/main/agent-bridge.ts)。`127.0.0.1:47823` だけで待ち受ける HTTP。合言葉（48 桁の 16 進）とポートは `userData/agent-bridge.json`（0600）に置く。断る要求: `Authorization: Bearer <合言葉>` が合わない（比べるのは `timingSafeEqual`）、`Origin` がある（ブラウザのページから）、`Host` が `127.0.0.1:<port>`・`localhost:<port>` でない（DNS rebinding）、本文が 1MB を超える、JSON でない。ポートが使われていたら、設定画面に「ポート 47823 がほかのアプリに使われています」 |
+| **フック** | 04 の「`http` フックで 127.0.0.1 に送れるか」は確かめず、`command` フックで curl を呼ぶ形にした（設定画面の「Claude Code」に設定例を出し、「コピー」で入れられる）。Stop は `curl -sf -m 120 ... /claude/stop || true`（フックの timeout 130）、Notification は `-m 5 ... >/dev/null || true`。kotodama が起動していない・合言葉が合わないときは、何も出さずに終わる（Claude Code は普通に止まる） |
+| **知らせ（Stop）** | `last_assistant_message` からマークダウン・コード・表・見出しを外し、1 文目を 80 文字までにして、macOS の `say -v Kyoko`（なければ既定の声。`execFile` で渡すのでシェルを通らない）で読み上げ、ピルに「Claude Code（プロジェクト名）」と文、返事の案内、残り秒数を出す。プロジェクト名は `cwd` の末尾。録音中に届いたら読み上げず、録音が終わってから出す。新しい知らせが来たら、前の知らせには `{}` を返す |
+| **返事** | 返事を待つ間に録音を始める（Control ダブルタップ・ホットキー・長押し、どれでもよい）と、`RecordingMode` が `reply` になる。選択は調べず、アプリ別の設定も使わない。AI 補正はディクテーションと同じ。止めると貼らずに `{"decision":"block","reason":"<返事>"}` をフックに返す。ピルは「Claude Code（kotodama）への返事を聞き取り中」→「Claude Code（kotodama）に返しました」。録音を始めたら読み上げを止める。履歴は `mode: 'reply'`（画面に「Claude Code に返事」） |
+| **返事の待ち方** | `AppConfig.agentReplySeconds`（15 / 25 / 45 秒、既定 25）。録音中は締切を止める。Esc・聞き取れなかったときは返事を返さず（欠けた返事で作業を続けさせない）、残りの時間（最短 8 秒）だけまた待つ。1 つの知らせは 110 秒で必ず `{}` を返す（curl の 120 秒より前）。そのとき録音中なら、返事はクリップボードに入れて「Claude Code が待つのをやめていました。返事はクリップボードに入れました」。Claude Code 側で止めた（curl が切れた）ときも知らせを消す |
+| **通知（Notification）** | 「許可待ちです」などを読み上げてピルに 6 秒出すだけ。答えない（許可の確認に声で答えない。04 のリスクのとおり）。返事を待っている知らせがあれば、そちらを出したままにする |
+| **設定** | 設定の「Claude Code」（新規 [`AgentPanel.tsx`](../src/renderer/src/views/settings/AgentPanel.tsx)）。`AppConfig.agentBridge`（既定 OFF）、`agentSpeak`（読み上げ。既定 ON）、`agentReplySeconds`。窓口の状態、フックの設定例（合言葉入り）と「コピー」、「試す」（Claude Code の代わりに知らせを出す。返事はピルに出すだけで、どこにも送らない） |
+| **ログ** | 返答や返事の中身は出さない（長さだけ）。`agent bridge: prompt #N (31 chars), waiting 25s for a reply` / `replying to prompt #N (12 chars)` / `prompt #N timeout` など |
+
+**確かめたこと**
+
+- `npm run typecheck` と `npm run build` が通る
+- 窓口を本物の HTTP で動かした（新しい部分の 97 項目の一部）: 合言葉・Origin・Host・大きすぎる本文・JSON でない要求を断る、知らせ → 返事で `block` と `reason` が返る、返事がなければ締切で `{}`、新しい知らせで前の知らせに `{}`、curl が切れたら知らせを消す、録音中の締切の止め方と、やめたときの待ち直し、通知は答えないこと、要約（マークダウン・見出し・コード・長い文）、合言葉のファイルが 0600
+- 設定例のコマンドそのものを `/bin/sh` で動かした（6 項目）: 返事があれば `{"decision":"block",...}` を出す、返事がなければ `{}`、Notification は何も出さない、合言葉が違う・kotodama が止まっているときは何も出さずに 0 で終わる、返事の中の `"`・`$HOME`・バッククォートがそのまま渡る
+- 録音の流れを偽の接続で: 返事の録音は貼らずに返す、選択を調べない、聞き取れなかったら返さず待ち直す、待つのをやめられていたらクリップボードへ、接続が切れたら返さずにエラー表示のあとで知らせを出し直す、知らせがなければふつうに貼る
+- ピル（知らせ・残り秒数・返事の聞き取り中・返した）と設定の「Claude Code」（ON・OFF・ポートのエラー）を画面写しで見た。`say -v '?'` に Kyoko があることを確かめた（音は鳴らしていない）
+
+**未確認**
+
+- 本物の Claude Code（VS Code 拡張と端末版）で、Stop フックの `block` と `reason` が効いて作業が続くか。フックの出力の形をそのまま受け取るか
+- 返事を待つ間（最大 25 秒）、Claude Code が動いたままに見えることが邪魔にならないか
+- 要約が 1 文目で足りるか（長い返答・表から始まる返答・英語の返答）。Kyoko の読み上げが聞き取りやすいか
+- 続けて返事をしたときの動き（Claude Code の `stop_hook_active` が付いた 2 回目以降の Stop でも、また知らせる作り。止めたければ返事をしない）
+- ポート 47823 がほかのアプリとぶつからないか（変えるときは `agent-bridge.json` の `port` を書き換えて kotodama を再起動し、設定例をコピーし直す）
+
 ### UX
 
 - **delta プレビューの精度**: 現状は delta を連結表示。確定前テキストの扱い（差分更新 vs 全文置換）は API イベント次第で要調整
-- **push-to-talk**（押している間だけ録音）— rule.md §8 参照。globalShortcut だけでは難しい
+- **push-to-talk**（押している間だけ録音）— 2026-12-16 に macOS だけ入れた（§8「小さな改善と止め方の追加」の 10）。Windows は未対応
 - **設定画面**: API キー変更 UX、接続テストボタン、エラー履歴の表示
 - **トレイアイコン**: `resources/trayTemplate.png` で差し替え可能（未配置時は従来の黒丸を実行時生成）。正式アイコン素材の用意は別途
 
@@ -635,6 +714,10 @@ const REALTIME_URL = 'wss://api.openai.com/v1/realtime?intent=transcription'
    - 音声編集モード → `src/main/selection.ts`（選択検出）, `src/main/voice-edit.ts`（書き換え）, `recording.ts` の `editOriginalText` 分岐
    - 貼ったあとに声で直す → `src/main/voice-fix.ts`（直す相手・置き換えてよいか・取り消して貼る）, `src/main/global-keys.ts`（Control 1 回・ほかの操作の見張り）, `recording.ts` の `startFixRecording`
    - 結果の履歴・失敗した録音の音声 → `src/main/history.ts`, `src/main/history-actions.ts`, `src/main/recovery.ts`
+   - アプリ別の設定・止めて送信 → `src/main/app-profiles.ts`, `src/shared/profiles.ts`, `recording.ts` の `sendEnterIfAllowed`
+   - 長押し録音 → `src/main/global-keys.ts`（`setHoldKey`）, `recording.ts` の `onHold*`
+   - クリップボードを戻す → `src/main/clipboard-snapshot.ts`, `text-injector.ts`, `selection.ts`
+   - Claude Code への返事 → `src/main/agent-bridge.ts`, `recording.ts` の `finishReply`
    - 音声 → `src/renderer/src/audio.ts`, `pcm-worklet.js`
    - UI → `src/renderer/src/App.tsx`
    - IPC/型 → `src/shared/ipc.ts`
