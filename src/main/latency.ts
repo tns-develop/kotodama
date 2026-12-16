@@ -2,7 +2,8 @@
  * 停止→貼り付けのレイテンシ計測。セッションごとに 1 行ログと JSONL 1 行を出す。
  * 時刻はすべて録音停止（T0）からの相対 ms。補正は録音中に始まるため負の値もありうる。
  * 貼れなかったセッション（中断・エラー・時間切れ・何も話さなかった）も outcome を付けて残す（補強 1）。
- * outcome のない古い行は ok
+ * outcome のない古い行は ok。
+ * at は端末の時刻を時差つきで書く（日本の設定なら 2026-12-16T14:11:10.123+09:00）。2026-12-16 より前の行は UTC（末尾が Z）
  */
 import { app } from 'electron'
 import { appendFile } from 'node:fs'
@@ -34,6 +35,21 @@ export type LatencyMeta = Record<string, string | number | boolean | undefined>
 
 function latencyLogPath(): string {
   return join(app.getPath('userData'), 'latency.jsonl')
+}
+
+/**
+ * 端末の時刻を、時差つきの ISO 8601 で書く（例: 2026-12-16T14:11:10.123+09:00）。
+ * 読む人がそのまま日本時間として読め、Date.parse でも元の時刻に戻せる
+ */
+export function localIsoString(date: Date = new Date()): string {
+  const pad = (n: number, width = 2): string => String(n).padStart(width, '0')
+  const offset = -date.getTimezoneOffset()
+  const abs = Math.abs(offset)
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    `T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}` +
+    `${offset >= 0 ? '+' : '-'}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`
+  )
 }
 
 export class LatencyTrace {
@@ -106,7 +122,7 @@ export class LatencyTrace {
     // API キーらしい文字列は伏せる（「Incorrect API key provided: sk-...」が入ることがある）
     const errorText = error ? error.replace(/sk-[\w*-]+/g, 'sk-…').slice(0, ERROR_MAX_CHARS) : undefined
     const entry = {
-      at: new Date().toISOString(),
+      at: localIsoString(),
       outcome,
       error: errorText,
       total: marks.paste,
