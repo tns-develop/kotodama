@@ -154,6 +154,13 @@ export interface AppConfig {
   /** 録音開始時に選択テキストを検出し、音声指示で書き換えるか。既定 true */
   voiceEditEnabled: boolean
   /**
+   * 音声編集・直すモードで何も話さずに止めたら、silentFormatPrompt の指示で文を整えるか。既定 true。
+   * false なら何もせずに終わる
+   */
+  formatOnSilence: boolean
+  /** 何も話さずに止めたときの指示。空文字なら初期値（shared/format.ts）を使う。既定は空文字 */
+  silentFormatPrompt: string
+  /**
    * 録音中にコピーしたテキストを、話していた位置に番号つきで添えるか（感動 A の試作）。既定 false。
    * 音声編集モードでは働かない
    */
@@ -240,6 +247,8 @@ export function getDefaultConfig(platform: KotodamaPlatform): AppConfig {
     soundEnabled: true,
     microphoneDeviceId: '',
     voiceEditEnabled: true,
+    formatOnSilence: true,
+    silentFormatPrompt: '',
     clipboardRefs: false,
     historyEnabled: true,
     historyMax: DEFAULT_HISTORY_MAX,
@@ -295,6 +304,10 @@ export interface RecordingStatePayload {
   replyTo?: string
   /** 止めたら送信する（補強 8。finalizing のとき） */
   send?: boolean
+  /** 何も話さずに止めたら文を整える。default=初期値の指示 / custom=設定で変えた指示 */
+  silentFormat?: 'default' | 'custom'
+  /** 何も話さなかったので、文を整えている（finalizing のとき） */
+  formatting?: boolean
 }
 
 /** 録音の外でピルに出す知らせ */

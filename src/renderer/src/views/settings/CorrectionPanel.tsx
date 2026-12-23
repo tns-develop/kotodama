@@ -1,4 +1,6 @@
+import { useState } from 'react'
 import type { CorrectionLevel, CorrectionWait } from '@shared/ipc'
+import { DEFAULT_SILENT_FORMAT_PROMPT, SILENT_FORMAT_PROMPT_MAX_CHARS } from '@shared/format'
 import { CORRECTION_MODELS } from '@shared/models'
 import { SelectRow, SettingGroup, SettingRow, SwitchRow } from './controls'
 import { ProjectFilesGroup } from './ProjectFilesGroup'
@@ -47,7 +49,52 @@ function voiceFixDescription(platform: string, doubleControl: boolean): string {
   return `${start}取り消し（⌘Z）を送ってから、直した文を貼ります。貼ったあとに別の操作をしたときとターミナルでは、置き換えずにクリップボードに入れます。追加課金があります。`
 }
 
+/** 何も話さずに止めたときの指示。設定の空文字は「初期値を使う」なので、初期値の文を入れて見せる */
+function SilentFormatPromptRow({ config, update, disabled }: ConfigPanelProps & { disabled: boolean }) {
+  /** 書き直すために全部消したところ。欄を離れるまでは、初期値の文を入れ直さない */
+  const [cleared, setCleared] = useState(false)
+  const isDefault = !config.silentFormatPrompt
+  const value = config.silentFormatPrompt || (cleared ? '' : DEFAULT_SILENT_FORMAT_PROMPT)
+  return (
+    <SettingRow
+      as="div"
+      label="何も話さずに止めたときの指示"
+      description="自由に書き換えられます（例:「英語に翻訳する」「3 行に要約する」）。空にすると初期値に戻ります。"
+      stacked
+      disabled={disabled}
+    >
+      <textarea
+        className="textarea--full"
+        aria-label="何も話さずに止めたときの指示"
+        value={value}
+        rows={9}
+        maxLength={SILENT_FORMAT_PROMPT_MAX_CHARS}
+        disabled={disabled}
+        onChange={(e) => {
+          const next = e.target.value
+          setCleared(next === '')
+          update('silentFormatPrompt', next === DEFAULT_SILENT_FORMAT_PROMPT ? '' : next)
+        }}
+        onBlur={() => setCleared(false)}
+      />
+      <button
+        type="button"
+        className="btn btn--small"
+        disabled={disabled || (isDefault && !cleared)}
+        onClick={() => {
+          setCleared(false)
+          update('silentFormatPrompt', '')
+        }}
+      >
+        初期値に戻す
+      </button>
+    </SettingRow>
+  )
+}
+
 export function CorrectionPanel({ config, update }: ConfigPanelProps) {
+  /** 整える相手（選択した文・直前に貼った文）を扱う設定が両方 OFF */
+  const noFormatTarget = !config.voiceEditEnabled && !config.voiceFix
   return (
     <>
       <SettingGroup title="文脈補正">
@@ -88,7 +135,7 @@ export function CorrectionPanel({ config, update }: ConfigPanelProps) {
       <SettingGroup title="音声編集">
         <SwitchRow
           label="選択したテキストを、話した指示で書き換える"
-          description="テキストを選択してから録音すると働きます。追加課金があります。選択の有無を確認するため、通常の音声入力の開始が僅かに遅くなります。"
+          description="テキストを選択してから録音すると働きます。「箇条書きにして」のほか、「AI への指示にして」と話すと、目的・背景・やること・条件に組み直します。追加課金があります。選択の有無を確認するため、通常の音声入力の開始が僅かに遅くなります。"
           checked={config.voiceEditEnabled}
           onChange={(v) => update('voiceEditEnabled', v)}
         />
@@ -97,6 +144,18 @@ export function CorrectionPanel({ config, update }: ConfigPanelProps) {
           description={voiceFixDescription(window.api.platform, config.doubleControl)}
           checked={config.voiceFix}
           onChange={(v) => update('voiceFix', v)}
+        />
+        <SwitchRow
+          label="何も話さずに止めたら、文を整える"
+          description="テキストを選択して（または貼った直後に）録音を始め、何も話さずに止めると、下の指示で整えます。やめるときは Esc を押します。元の文は履歴に残ります。追加課金があります。"
+          checked={config.formatOnSilence}
+          disabled={noFormatTarget}
+          onChange={(v) => update('formatOnSilence', v)}
+        />
+        <SilentFormatPromptRow
+          config={config}
+          update={update}
+          disabled={noFormatTarget || !config.formatOnSilence}
         />
       </SettingGroup>
 

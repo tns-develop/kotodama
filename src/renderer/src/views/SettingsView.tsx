@@ -5,6 +5,7 @@ import {
   type MacPermissionKind,
   type MacPermissionStatus
 } from '@shared/ipc'
+import { normalizeSilentFormatPrompt } from '@shared/format'
 import { isCoveredByDictionary, type LearnedCandidate, type LearningSummary } from '@shared/learning'
 import { isValidAccelerator } from '../lib/accelerator'
 import { listAudioInputDevices, type AudioInputDevice } from '../lib/audio-devices'
@@ -257,6 +258,8 @@ export function SettingsView() {
         soundEnabled: config.soundEnabled,
         microphoneDeviceId: config.microphoneDeviceId,
         voiceEditEnabled: config.voiceEditEnabled,
+        formatOnSilence: config.formatOnSilence,
+        silentFormatPrompt: normalizeSilentFormatPrompt(config.silentFormatPrompt),
         voiceFix: config.voiceFix,
         fixHotkey: fixKey,
         clipboardRefs: config.clipboardRefs,

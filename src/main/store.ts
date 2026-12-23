@@ -6,6 +6,7 @@ import { sanitizeDictionary } from '@shared/dictionary'
 import { sanitizeProfiles } from '@shared/profiles'
 import { sanitizeProjectFolders } from '@shared/project'
 import { sanitizeHistoryMax } from '@shared/history'
+import { normalizeSilentFormatPrompt } from '@shared/format'
 
 function apiKeyPath(): string {
   return join(app.getPath('userData'), 'apikey.bin')
@@ -52,9 +53,10 @@ export function loadConfig(): AppConfig {
     if (typeof merged.pasteLastHotkey !== 'string') merged.pasteLastHotkey = ''
     if (typeof merged.fixHotkey !== 'string') merged.fixHotkey = ''
     if (typeof merged.voiceFix !== 'boolean') merged.voiceFix = defaults.voiceFix
-    for (const key of ['launchAtLogin', 'restoreClipboard', 'quickShortSegments', 'agentBridge', 'agentSpeak'] as const) {
+    for (const key of ['launchAtLogin', 'restoreClipboard', 'quickShortSegments', 'agentBridge', 'agentSpeak', 'formatOnSilence'] as const) {
       if (typeof merged[key] !== 'boolean') merged[key] = defaults[key]
     }
+    merged.silentFormatPrompt = normalizeSilentFormatPrompt(merged.silentFormatPrompt)
     merged.appProfiles = sanitizeProfiles(merged.appProfiles)
     if (typeof merged.sendHotkey !== 'string') merged.sendHotkey = ''
     if (merged.holdKey !== 'rightOption' && merged.holdKey !== 'rightCommand') merged.holdKey = ''

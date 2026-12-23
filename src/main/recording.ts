@@ -11,6 +11,8 @@
  * 貼ったあとも、声で直せる（感動 C の試作）: 貼った文を voice-fix.ts に覚えさせ、
  * 直すモード（startFixRecording）では選択の代わりにその文を音声指示で直し、取り消してから貼り直す
  *
+ * 選択した文・直前に貼った文があるときに何も話さずに止めたら、設定の指示で整える（formatOnSilence）
+ *
  * そのほか:
  * - アプリ別の設定（補強 9）: 前面のアプリで、整える強さ・言語・補正に足す指示をこのセッションだけ変える
  * - 止めて送信（補強 8）: Shift を押しながら止める・「止めて送信」のホットキーで止めると、貼ったあと Enter を送る。
@@ -63,7 +65,8 @@ import { focusLabel, focusProbeError, probeFocus, sameFocus, type FocusProbe } f
 import { addHistory } from './history'
 import { AudioKeeper, maskSecrets } from './recovery'
 import type { ProjectFilesPrompt } from './post-process'
-import { applyVoiceEdit } from './voice-edit'
+import { normalizeSilentFormatPrompt } from '@shared/format'
+import { applyFormat, applyVoiceEdit, hasNoInstruction } from './voice-edit'
 import { deliverFix, markFixStale, rememberResult, setEscapeOwned } from './voice-fix'
 import { setCtrlKeyMode } from './global-keys'
 import { ensureMicrophoneAccess, runMacPermissionOnboarding } from './permissions'
@@ -136,6 +139,12 @@ interface SessionRecord {
   clipboardBefore: ClipboardSnapshot | null
   /** 止めたら送信する（補強 8） */
   send: boolean
+  /** 何も話さずに止めたら文を整える（どの指示か）。整えないなら null */
+  silentFormat: 'default' | 'custom' | null
+  /** 何も話さなかったので、文を整えている */
+  formatting: boolean
+  /** 長い録音の確認に応答がなく、自動で止めた。置き忘れなので、何も話していなくても整えない */
+  autoStopped: boolean
 }
 
 /** 長押しの 1 回分（キーを押してから離すまで） */
@@ -226,7 +235,9 @@ function buildStatePayload(state: RecordingState, message?: string): RecordingSt
     selectionPreview: buildSelectionPreview(),
     profile: record?.profile?.name,
     replyTo: record?.reply?.label,
-    send: record?.send || undefined
+    send: record?.send || undefined,
+    silentFormat: record?.silentFormat ?? undefined,
+    formatting: record?.formatting || undefined
   }
 }
 
@@ -320,6 +331,7 @@ function showLongRecordingPrompt(): void {
   openLongRecordingDialog(expiresAt)
   longRecordingAutoStopTimer = setTimeout(() => {
     longRecordingAutoStopTimer = null
+    if (sessionRecord) sessionRecord.autoStopped = true
     handleLongRecordingResponse('stop')
   }, LONG_RECORDING_DIALOG_TIMEOUT_MS)
 }
@@ -577,7 +589,15 @@ async function startRecording(fixOriginal: string | null = null, hold: HoldPress
     profile,
     reply,
     clipboardBefore,
-    send: false
+    send: false,
+    silentFormat:
+      editOriginalText && config.formatOnSilence
+        ? normalizeSilentFormatPrompt(config.silentFormatPrompt)
+          ? 'custom'
+          : 'default'
+        : null,
+    formatting: false,
+    autoStopped: false
   }
   const audio = new AudioKeeper()
   sessionRecord = record
@@ -943,9 +963,12 @@ async function finishSession(
 
   // 区切りの無音中に停止した場合、その区間は commit 済みなので commit しない（STT 待ちがなくなる）
   const hasAudio = appendedBytes >= MIN_COMMIT_BYTES
+  // 何も話さずに止めたら文を整えるとき、無音は文字起こしに送らない。待ちがなくなり、
+  // 無音から作られた架空の文を指示として選択範囲を書き換えてしまうこともない
+  const silent = record.silentFormat !== null && !session.hasUncommittedSpeech && session.vadStats().autoCommits === 0
   // 区間がまだ無いときは、発話を検出できていなくても従来どおり全体を commit する（小声の取りこぼし防止）
   const needCommit =
-    session.hasUncommittedSpeech || (sessionPipeline.segmentCount === 0 && hasAudio)
+    session.hasUncommittedSpeech || (sessionPipeline.segmentCount === 0 && hasAudio && !silent)
   if (needCommit) {
     const ms = Math.round((appendedBytes / PCM_BYTES_PER_SEC) * 1000)
     console.log(`[kotodama] committing: sent ${appendedBytes} bytes (~${ms}ms of audio)`)
@@ -984,6 +1007,8 @@ async function finishSession(
 
   let text: string
   let raw: string
+  /** 履歴に添える文（何も話さずに整えたとき） */
+  let formatNote: string | null = null
   if (editOriginal) {
     const fixing = record.mode === 'fix'
     raw = sessionPipeline.rawText()
@@ -997,29 +1022,42 @@ async function finishSession(
       teardownSession('error', `${missing}。${fixing ? '直さず' : '編集せず'}、${kept}`, incompleteOutcome)
       return
     }
-    if (!raw) {
-      teardownSession('idle', undefined, 'empty')
-      return
+    if (record.silentFormat && hasNoInstruction(raw)) {
+      const formatted = await formatSilently(editOriginal, config, apiKey, dictionary, record, sessionTrace, sessionPipeline)
+      if (formatted === null) return
+      // 履歴の「生の文」に整える前の文を残す（取り消しが効かないアプリでも取り出せるように）
+      if (fixing) {
+        await finishFix(formatted, editOriginal, record, sessionTrace, sessionPipeline, FORMAT_NOTE)
+        return
+      }
+      text = formatted
+      raw = editOriginal
+      formatNote = FORMAT_NOTE
+    } else {
+      if (!raw) {
+        teardownSession('idle', undefined, 'empty')
+        return
+      }
+      const endEdit = sessionTrace.startCorrection()
+      const result = await applyVoiceEdit(editOriginal, raw, apiKey, config, dictionary, fixing ? 'last' : 'selection')
+      const edited = result?.content ?? null
+      endEdit(edited ? 'ok' : 'failed', result?.serviceTier)
+      sessionTrace.mark('llmDone')
+      if (sessionPipeline.isAborted) return
+      // 失敗時は貼り付けない（選択範囲・貼った文を壊さない）。話した指示は履歴に残す
+      if (!edited) {
+        const failure = fixing ? '直せませんでした' : 'テキストの編集に失敗しました'
+        saveHistory(record, { raw, text: '', outcome: 'failed', note: failure }, null)
+        sessionTrace.report('error', failure)
+        teardownSession('error', `${failure}（指示は履歴に残しました）`, 'error')
+        return
+      }
+      if (fixing) {
+        await finishFix(edited, raw, record, sessionTrace, sessionPipeline)
+        return
+      }
+      text = edited
     }
-    const endEdit = sessionTrace.startCorrection()
-    const result = await applyVoiceEdit(editOriginal, raw, apiKey, config, dictionary, fixing ? 'last' : 'selection')
-    const edited = result?.content ?? null
-    endEdit(edited ? 'ok' : 'failed', result?.serviceTier)
-    sessionTrace.mark('llmDone')
-    if (sessionPipeline.isAborted) return
-    // 失敗時は貼り付けない（選択範囲・貼った文を壊さない）。話した指示は履歴に残す
-    if (!edited) {
-      const failure = fixing ? '直せませんでした' : 'テキストの編集に失敗しました'
-      saveHistory(record, { raw, text: '', outcome: 'failed', note: failure }, null)
-      sessionTrace.report('error', failure)
-      teardownSession('error', `${failure}（指示は履歴に残しました）`, 'error')
-      return
-    }
-    if (fixing) {
-      await finishFix(edited, raw, record, sessionTrace, sessionPipeline)
-      return
-    }
-    text = edited
   } else {
     text = await sessionPipeline.finalize(
       correctionDeadline(config.correctionWait, sessionTrace, sessionPipeline)
@@ -1058,7 +1096,7 @@ async function finishSession(
     // キー送出に失敗した。文はクリップボードに入っている（貼り付けはクリップボードを経由する）
     const message = err instanceof Error ? err.message : '貼り付けに失敗しました'
     rememberResult(text, 'not-pasted')
-    saveHistory(record, { raw, text, outcome: 'copied', note: message }, incomplete ? audio.take() : null)
+    saveHistory(record, { raw, text, outcome: 'copied', note: joinNotes(formatNote, message) }, incomplete ? audio.take() : null)
     sessionTrace.report('error', message)
     teardownSession('error', `${message}（文はクリップボードに入っています）`, 'error')
     return
@@ -1080,7 +1118,8 @@ async function finishSession(
   // 足りない分があれば、音声を残して文字起こしし直せるようにする
   const pcm = incomplete ? audio.take() : null
   const outcome: HistoryOutcome = incomplete ? 'partial' : delivered
-  const note = delivered === 'copied' ? 'アクセシビリティの許可がないので貼れませんでした' : incomplete ? missing : null
+  const problem = delivered === 'copied' ? 'アクセシビリティの許可がないので貼れませんでした' : incomplete ? missing : null
+  const note = joinNotes(formatNote, problem)
   saveHistory(record, { raw, text, outcome, note }, pcm)
   if (incomplete) {
     sessionTrace.setMeta({ rescued: 'pasted' })
@@ -1120,6 +1159,59 @@ async function finishSession(
   teardownSession('idle', undefined, 'ok')
   const skipped = sendResult ? sendSkippedNotice(sendResult, record.profile) : null
   if (skipped) showOverlayNotice({ text: skipped, tone: 'info' }, AFTER_NOTICE_MS)
+}
+
+/** 何も話さずに整えた結果に添える、履歴の文 */
+const FORMAT_NOTE = '指示がなかったので、設定の指示で整えました（「文字起こしの生の文」に元の文があります）'
+/** 音声が 1 つも届かないまま録音がこれより長く続いたら、マイクの不調とみなす（起動は約 0.5 秒） */
+const NO_AUDIO_LIMIT_MS = 2000
+
+function joinNotes(...notes: Array<string | null>): string | null {
+  return notes.filter(Boolean).join('。') || null
+}
+
+/**
+ * 何も話さずに止めたときの整形。整えた文を返す。貼るものがないとき（変わらない・失敗・中断・整えない場合）は
+ * 後始末まで済ませて null を返す
+ */
+async function formatSilently(
+  original: string,
+  config: AppConfig,
+  apiKey: string,
+  dictionary: readonly DictionaryEntry[],
+  record: SessionRecord,
+  sessionTrace: LatencyTrace,
+  sessionPipeline: TranscriptPipeline
+): Promise<string | null> {
+  const noAudio = appendedBytes === 0 && Date.now() - record.at > NO_AUDIO_LIMIT_MS
+  if (record.autoStopped || noAudio) {
+    // 置き忘れ・マイクの不調。話したつもりの指示と違う形に書き換えない
+    sessionTrace.setMeta({ format: noAudio ? 'skipped-no-audio' : 'skipped-auto-stop' })
+    teardownSession('idle', undefined, 'empty')
+    return null
+  }
+  record.formatting = true
+  setState('finalizing')
+  sessionTrace.setMeta({ format: 'silent', formatCustom: record.silentFormat === 'custom' || undefined })
+  const endFormat = sessionTrace.startCorrection()
+  const result = await applyFormat(original, apiKey, config, dictionary)
+  endFormat(result.ok ? 'ok' : 'failed', result.serviceTier)
+  sessionTrace.mark('llmDone')
+  if (sessionPipeline.isAborted) return null
+  if (!result.ok) {
+    const failure =
+      result.reason === 'length' ? '整えた文の長さが元と大きく違うので、貼りませんでした' : '文を整えられませんでした'
+    sessionTrace.report('error', failure)
+    teardownSession('error', failure, 'error')
+    return null
+  }
+  if (result.text === original) {
+    sessionTrace.setMeta({ format: 'unchanged' })
+    teardownSession('idle', undefined, 'empty')
+    showOverlayNotice({ text: '直すところはありませんでした', tone: 'info' }, AFTER_NOTICE_MS)
+    return null
+  }
+  return result.text
 }
 
 /** 返事をピルに出すときの長さ */
@@ -1176,7 +1268,8 @@ async function finishFix(
   instruction: string,
   record: SessionRecord,
   sessionTrace: LatencyTrace,
-  sessionPipeline: TranscriptPipeline
+  sessionPipeline: TranscriptPipeline,
+  extraNote: string | null = null
 ): Promise<void> {
   let delivery: Awaited<ReturnType<typeof deliverFix>>
   try {
@@ -1184,7 +1277,7 @@ async function finishFix(
   } catch (err) {
     // キー送出に失敗した。直した文はクリップボードに入っている（取り消しの前でも後でも）
     const message = err instanceof Error ? err.message : '貼り付けに失敗しました'
-    saveHistory(record, { raw: instruction, text: fixed, outcome: 'copied', note: message }, null)
+    saveHistory(record, { raw: instruction, text: fixed, outcome: 'copied', note: joinNotes(extraNote, message) }, null)
     sessionTrace.report('error', message)
     if (!sessionPipeline.isAborted) {
       teardownSession('error', `${message}（直した文はクリップボードに入っています）`, 'error')
@@ -1196,7 +1289,7 @@ async function finishFix(
   // どれだけ置き換えられたか、置き換えなかった理由は何が多いかを見る
   sessionTrace.setMeta({ chars: fixed.length, fixReplaced: delivery.replaced, fixBlocked: delivery.block })
   const reason = delivery.reason ? `${delivery.reason}、置き換えませんでした` : null
-  saveHistory(record, { raw: instruction, text: fixed, outcome: delivery.replaced ? 'pasted' : 'copied', note: reason }, null)
+  saveHistory(record, { raw: instruction, text: fixed, outcome: delivery.replaced ? 'pasted' : 'copied', note: joinNotes(extraNote, reason) }, null)
   if (sessionPipeline.isAborted) return
   if (!delivery.replaced) {
     sessionTrace.report('copied')

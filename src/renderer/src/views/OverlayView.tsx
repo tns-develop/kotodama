@@ -75,6 +75,9 @@ export function OverlayView() {
   const [profile, setProfile] = useState('')
   const [replyTo, setReplyTo] = useState('')
   const [send, setSend] = useState(false)
+  /** 何も話さずに止めたら文を整える（どの指示か）・整えている最中 */
+  const [silentFormat, setSilentFormat] = useState<'default' | 'custom' | null>(null)
+  const [formatting, setFormatting] = useState(false)
   /** 入力の音量・停止後の補正の進み具合（補強 6） */
   const [level, setLevel] = useState(0)
   const [progress, setProgress] = useState<CorrectionProgress | null>(null)
@@ -94,6 +97,8 @@ export function OverlayView() {
       setProfile(p.profile ?? '')
       setReplyTo(p.replyTo ?? '')
       setSend(!!p.send)
+      setSilentFormat(p.silentFormat ?? null)
+      setFormatting(!!p.formatting)
       if (p.state === 'recording' || p.state === 'connecting') setPartial('')
       setErrorMessage(p.state === 'error' ? (p.message ?? '') : '')
       // 新しい録音の始まりと終わりで消す（聞き取り中に戻ったときは、接続中にコピーした数を残す）
@@ -151,7 +156,10 @@ export function OverlayView() {
     return () => clearInterval(timer)
   }, [notice])
 
-  const label = MODE_STATE_LABELS[mode]?.[state] || STATE_LABELS[state]
+  const label =
+    formatting && state === 'finalizing' ? '整えています…' : MODE_STATE_LABELS[mode]?.[state] || STATE_LABELS[state]
+  // 話し始めたら（文字が出たら）消す
+  const showSilentFormat = silentFormat && state === 'recording' && !partial
   const targetLabel = TARGET_CHIP_LABELS[mode]
   const active = state === 'recording' || state === 'finalizing'
   const showSelection = targetLabel && selectionPreview && state !== 'idle' && state !== 'error'
@@ -191,6 +199,13 @@ export function OverlayView() {
       {showSelection && (
         <div className="edit-chip">
           {targetLabel}: {selectionPreview}
+        </div>
+      )}
+      {showSilentFormat && (
+        <div className="edit-chip">
+          {silentFormat === 'custom'
+            ? '何も言わずに止めると、設定の指示で整えます'
+            : '何も言わずに止めると、読みやすく整えます'}
         </div>
       )}
       {showProfile && <div className="edit-chip">{profile} の設定で整えます</div>}

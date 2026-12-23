@@ -316,6 +316,11 @@
   resize: vertical;
 }
 
+/* 入力欄を 1 行分の幅にし、ボタンを次の行に送る */
+.setting-row--stacked textarea.textarea--full {
+  flex-basis: 100%;
+}
+
 .settings ::placeholder {
   color: var(--muted);
   opacity: 0.8;
