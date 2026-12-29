@@ -15,7 +15,7 @@ const VOICE_EDIT_TIMEOUT_MS = 8000
 const TIMEOUT_PER_1000_CHARS_MS = 4000
 const TIMEOUT_MAX_MS = 30_000
 
-function editTimeoutMs(original: string): number {
+export function editTimeoutMs(original: string): number {
   const extra = Math.max(0, original.length - 1000) / 1000
   return Math.min(TIMEOUT_MAX_MS, Math.round(VOICE_EDIT_TIMEOUT_MS + extra * TIMEOUT_PER_1000_CHARS_MS))
 }

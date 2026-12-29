@@ -49,6 +49,8 @@ export const IPC = {
   loginItemGet: 'loginItem:get',
   /** 録音を始めたときに前面にあったアプリ（アプリ別の設定の候補。補強 9） */
   recentApps: 'apps:recent',
+  /** 訳文のウィンドウに出す文を取る */
+  translationGet: 'translation:get',
   /** Claude Code の窓口の状態と、フックの設定例（感動 B） */
   agentStatus: 'agent:status',
   /** フックの設定例をクリップボードに入れる */
@@ -68,6 +70,8 @@ export const IPC = {
   segmentFailures: 'recording:failures',
   /** 履歴が変わった（一覧を送る） */
   historyChanged: 'history:changed',
+  /** 訳文が変わった（訳文のウィンドウにだけ送る） */
+  translationChanged: 'translation:changed',
   /** 録音の外でピルに出す知らせ（文字起こしし直した結果など）。null で消す */
   overlayNotice: 'overlay:notice',
   /** 入力の音量（0〜1。約 10 回/秒。ピルにだけ送る。補強 6） */
@@ -161,6 +165,11 @@ export interface AppConfig {
   /** 何も話さずに止めたときの指示。空文字なら初期値（shared/format.ts）を使う。既定は空文字 */
   silentFormatPrompt: string
   /**
+   * 選択した文が英語のとき、何も話さずに止めたら、整える代わりに日本語に訳すか。既定 true。
+   * 訳文は貼らず、ウィンドウに出してクリップボードに入れる。formatOnSilence が false なら働かない
+   */
+  translateEnglish: boolean
+  /**
    * 録音中にコピーしたテキストを、話していた位置に番号つきで添えるか（感動 A の試作）。既定 false。
    * 音声編集モードでは働かない
    */
@@ -249,6 +258,7 @@ export function getDefaultConfig(platform: KotodamaPlatform): AppConfig {
     voiceEditEnabled: true,
     formatOnSilence: true,
     silentFormatPrompt: '',
+    translateEnglish: true,
     clipboardRefs: false,
     historyEnabled: true,
     historyMax: DEFAULT_HISTORY_MAX,
@@ -292,6 +302,9 @@ export type RecordingState = 'idle' | 'connecting' | 'recording' | 'finalizing' 
  */
 export type RecordingMode = 'dictate' | 'edit' | 'fix' | 'reply'
 
+/** 何も話さずに止めたらすること。default=初期値の指示で整える / custom=設定で変えた指示で整える / translate=日本語に訳す */
+export type SilentFormat = 'default' | 'custom' | 'translate'
+
 export interface RecordingStatePayload {
   state: RecordingState
   message?: string
@@ -304,9 +317,9 @@ export interface RecordingStatePayload {
   replyTo?: string
   /** 止めたら送信する（補強 8。finalizing のとき） */
   send?: boolean
-  /** 何も話さずに止めたら文を整える。default=初期値の指示 / custom=設定で変えた指示 */
-  silentFormat?: 'default' | 'custom'
-  /** 何も話さなかったので、文を整えている（finalizing のとき） */
+  /** 何も話さずに止めたらすること */
+  silentFormat?: SilentFormat
+  /** 何も話さなかったので、文を整えている・訳している（finalizing のとき） */
   formatting?: boolean
 }
 
@@ -421,6 +434,9 @@ export interface KotodamaApi {
   copyHistory(id: string, which: 'text' | 'raw'): Promise<boolean>
   retranscribeHistory(id: string): Promise<RetranscribeResult>
   openHistory(): void
+  /** 訳文のウィンドウに出す文 */
+  getTranslation(): Promise<string>
+  onTranslation(cb: (text: string) => void): Unsubscribe
   getLoginItem(): Promise<LoginItemState>
   /** 録音を始めたときに前面にあったアプリ（新しい順） */
   getRecentApps(): Promise<RecentApp[]>

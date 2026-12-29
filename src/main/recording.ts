@@ -11,7 +11,8 @@
  * 貼ったあとも、声で直せる（感動 C の試作）: 貼った文を voice-fix.ts に覚えさせ、
  * 直すモード（startFixRecording）では選択の代わりにその文を音声指示で直し、取り消してから貼り直す
  *
- * 選択した文・直前に貼った文があるときに何も話さずに止めたら、設定の指示で整える（formatOnSilence）
+ * 選択した文・直前に貼った文があるときに何も話さずに止めたら、設定の指示で整える（formatOnSilence）。
+ * 選択した文が英語なら、整える代わりに日本語に訳し、貼らずにウィンドウに出す（translateEnglish）
  *
  * そのほか:
  * - アプリ別の設定（補強 9）: 前面のアプリで、整える強さ・言語・補正に足す指示をこのセッションだけ変える
@@ -32,7 +33,8 @@ import {
   LongRecordingAction,
   RecordingMode,
   RecordingState,
-  RecordingStatePayload
+  RecordingStatePayload,
+  SilentFormat
 } from '@shared/ipc'
 import type { HistoryOutcome } from '@shared/history'
 import type { DictionaryEntry } from '@shared/dictionary'
@@ -67,6 +69,7 @@ import { AudioKeeper, maskSecrets } from './recovery'
 import type { ProjectFilesPrompt } from './post-process'
 import { normalizeSilentFormatPrompt } from '@shared/format'
 import { applyFormat, applyVoiceEdit, hasNoInstruction } from './voice-edit'
+import { isEnglishText, translateToJapanese } from './translate'
 import { deliverFix, markFixStale, rememberResult, setEscapeOwned } from './voice-fix'
 import { setCtrlKeyMode } from './global-keys'
 import { ensureMicrophoneAccess, runMacPermissionOnboarding } from './permissions'
@@ -81,7 +84,8 @@ import {
   sendToOverlay,
   sendToggle,
   showOverlay,
-  showOverlayNotice
+  showOverlayNotice,
+  showTranslationWindow
 } from './windows'
 import { updateTray } from './tray'
 
@@ -139,9 +143,9 @@ interface SessionRecord {
   clipboardBefore: ClipboardSnapshot | null
   /** 止めたら送信する（補強 8） */
   send: boolean
-  /** 何も話さずに止めたら文を整える（どの指示か）。整えないなら null */
-  silentFormat: 'default' | 'custom' | null
-  /** 何も話さなかったので、文を整えている */
+  /** 何も話さずに止めたらすること。何もしないなら null */
+  silentFormat: SilentFormat | null
+  /** 何も話さなかったので、文を整えている・訳している */
   formatting: boolean
   /** 長い録音の確認に応答がなく、自動で止めた。置き忘れなので、何も話していなくても整えない */
   autoStopped: boolean
@@ -590,12 +594,7 @@ async function startRecording(fixOriginal: string | null = null, hold: HoldPress
     reply,
     clipboardBefore,
     send: false,
-    silentFormat:
-      editOriginalText && config.formatOnSilence
-        ? normalizeSilentFormatPrompt(config.silentFormatPrompt)
-          ? 'custom'
-          : 'default'
-        : null,
+    silentFormat: editOriginalText ? silentFormatFor(editOriginalText, sessionMode, config) : null,
     formatting: false,
     autoStopped: false
   }
@@ -768,6 +767,13 @@ async function startRecording(fixOriginal: string | null = null, hold: HoldPress
         teardownSession('error', err instanceof Error ? err.message : '確定処理に失敗しました', 'error')
       }
     })
+}
+
+/** 何も話さずに止めたらすることを決める。訳すのは選択した文だけ（声で英語にして貼った文を、日本語に戻さないように） */
+function silentFormatFor(original: string, mode: RecordingMode, config: AppConfig): SilentFormat | null {
+  if (!config.formatOnSilence) return null
+  if (mode === 'edit' && config.translateEnglish && isEnglishText(original)) return 'translate'
+  return normalizeSilentFormatPrompt(config.silentFormatPrompt) ? 'custom' : 'default'
 }
 
 /**
@@ -1023,6 +1029,10 @@ async function finishSession(
       return
     }
     if (record.silentFormat && hasNoInstruction(raw)) {
+      if (record.silentFormat === 'translate') {
+        await finishTranslation(editOriginal, config, apiKey, dictionary, record, sessionTrace, sessionPipeline)
+        return
+      }
       const formatted = await formatSilently(editOriginal, config, apiKey, dictionary, record, sessionTrace, sessionPipeline)
       if (formatted === null) return
       // 履歴の「生の文」に整える前の文を残す（取り消しが効かないアプリでも取り出せるように）
@@ -1170,6 +1180,15 @@ function joinNotes(...notes: Array<string | null>): string | null {
   return notes.filter(Boolean).join('。') || null
 }
 
+/** 置き忘れ・マイクの不調なら、後始末をして true を返す（話したつもりの指示と違うことをしない） */
+function endIfNotIntended(record: SessionRecord, sessionTrace: LatencyTrace): boolean {
+  const noAudio = appendedBytes === 0 && Date.now() - record.at > NO_AUDIO_LIMIT_MS
+  if (!record.autoStopped && !noAudio) return false
+  sessionTrace.setMeta({ format: noAudio ? 'skipped-no-audio' : 'skipped-auto-stop' })
+  teardownSession('idle', undefined, 'empty')
+  return true
+}
+
 /**
  * 何も話さずに止めたときの整形。整えた文を返す。貼るものがないとき（変わらない・失敗・中断・整えない場合）は
  * 後始末まで済ませて null を返す
@@ -1183,13 +1202,7 @@ async function formatSilently(
   sessionTrace: LatencyTrace,
   sessionPipeline: TranscriptPipeline
 ): Promise<string | null> {
-  const noAudio = appendedBytes === 0 && Date.now() - record.at > NO_AUDIO_LIMIT_MS
-  if (record.autoStopped || noAudio) {
-    // 置き忘れ・マイクの不調。話したつもりの指示と違う形に書き換えない
-    sessionTrace.setMeta({ format: noAudio ? 'skipped-no-audio' : 'skipped-auto-stop' })
-    teardownSession('idle', undefined, 'empty')
-    return null
-  }
+  if (endIfNotIntended(record, sessionTrace)) return null
   record.formatting = true
   setState('finalizing')
   sessionTrace.setMeta({ format: 'silent', formatCustom: record.silentFormat === 'custom' || undefined })
@@ -1212,6 +1225,49 @@ async function formatSilently(
     return null
   }
   return result.text
+}
+
+/**
+ * 選択した英語を日本語に訳す。貼らずに、訳文のウィンドウとクリップボードに出す
+ * （読むだけの画面には貼れず、チャットやターミナルでは入力欄に入ってしまうため）
+ */
+async function finishTranslation(
+  original: string,
+  config: AppConfig,
+  apiKey: string,
+  dictionary: readonly DictionaryEntry[],
+  record: SessionRecord,
+  sessionTrace: LatencyTrace,
+  sessionPipeline: TranscriptPipeline
+): Promise<void> {
+  if (endIfNotIntended(record, sessionTrace)) return
+  record.formatting = true
+  setState('finalizing')
+  sessionTrace.setMeta({ format: 'translate' })
+  const endTranslate = sessionTrace.startCorrection()
+  const result = await translateToJapanese(original, apiKey, config, dictionary)
+  endTranslate(result.ok || result.reason === 'nothing' ? 'ok' : 'failed', result.serviceTier)
+  sessionTrace.mark('llmDone')
+  if (sessionPipeline.isAborted) return
+  if (!result.ok) {
+    if (result.reason === 'nothing') {
+      sessionTrace.setMeta({ format: 'unchanged' })
+      teardownSession('idle', undefined, 'empty')
+      showOverlayNotice({ text: '日本語に訳すところはありませんでした', tone: 'info' }, AFTER_NOTICE_MS)
+      return
+    }
+    const failure = '日本語に訳せませんでした'
+    sessionTrace.report('error', failure)
+    teardownSession('error', failure, 'error')
+    return
+  }
+  copyText(result.text)
+  rememberResult(result.text, 'not-pasted')
+  sessionTrace.setMeta({ chars: result.text.length })
+  saveHistory(record, { raw: original, text: result.text, outcome: 'translated', note: null }, null)
+  sessionTrace.report('copied')
+  teardownSession('idle', undefined, 'copied')
+  showTranslationWindow(result.text)
 }
 
 /** 返事をピルに出すときの長さ */

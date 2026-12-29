@@ -3,7 +3,8 @@ import {
   type CorrectionProgress,
   type OverlayNotice,
   type RecordingMode,
-  type RecordingState
+  type RecordingState,
+  type SilentFormat
 } from '@shared/ipc'
 
 const STATE_LABELS: Record<RecordingState, string> = {
@@ -34,6 +35,13 @@ const MODE_STATE_LABELS: Partial<Record<RecordingMode, Partial<Record<RecordingS
 const TARGET_CHIP_LABELS: Partial<Record<RecordingMode, string>> = {
   edit: '選択中',
   fix: '直す文'
+}
+
+/** 何も話さずに止めたらすることの案内 */
+const SILENT_FORMAT_HINTS: Record<SilentFormat, string> = {
+  default: '何も言わずに止めると、読みやすく整えます',
+  custom: '何も言わずに止めると、設定の指示で整えます',
+  translate: '何も言わずに止めると、日本語に訳します'
 }
 
 /** この文字数を超えたら、先頭が切れていることを薄く見せる（4 行に収まらないおおよその長さ） */
@@ -75,8 +83,8 @@ export function OverlayView() {
   const [profile, setProfile] = useState('')
   const [replyTo, setReplyTo] = useState('')
   const [send, setSend] = useState(false)
-  /** 何も話さずに止めたら文を整える（どの指示か）・整えている最中 */
-  const [silentFormat, setSilentFormat] = useState<'default' | 'custom' | null>(null)
+  /** 何も話さずに止めたらすること・それをしている最中 */
+  const [silentFormat, setSilentFormat] = useState<SilentFormat | null>(null)
   const [formatting, setFormatting] = useState(false)
   /** 入力の音量・停止後の補正の進み具合（補強 6） */
   const [level, setLevel] = useState(0)
@@ -157,7 +165,11 @@ export function OverlayView() {
   }, [notice])
 
   const label =
-    formatting && state === 'finalizing' ? '整えています…' : MODE_STATE_LABELS[mode]?.[state] || STATE_LABELS[state]
+    formatting && state === 'finalizing'
+      ? silentFormat === 'translate'
+        ? '日本語に訳しています…'
+        : '整えています…'
+      : MODE_STATE_LABELS[mode]?.[state] || STATE_LABELS[state]
   // 話し始めたら（文字が出たら）消す
   const showSilentFormat = silentFormat && state === 'recording' && !partial
   const targetLabel = TARGET_CHIP_LABELS[mode]
@@ -202,11 +214,7 @@ export function OverlayView() {
         </div>
       )}
       {showSilentFormat && (
-        <div className="edit-chip">
-          {silentFormat === 'custom'
-            ? '何も言わずに止めると、設定の指示で整えます'
-            : '何も言わずに止めると、読みやすく整えます'}
-        </div>
+        <div className="edit-chip">{SILENT_FORMAT_HINTS[silentFormat]}</div>
       )}
       {showProfile && <div className="edit-chip">{profile} の設定で整えます</div>}
       {showClips && <div className="edit-chip">コピー {clipCount} 件を文に添えます</div>}

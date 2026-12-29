@@ -11,7 +11,8 @@ const OUTCOME_BADGES: Partial<Record<HistoryOutcome, { tone: 'ok' | 'warn' | 'ba
   copied: { tone: 'warn', label: '貼れず（クリップボードへ）' },
   partial: { tone: 'warn', label: '途中まで' },
   failed: { tone: 'bad', label: '失敗' },
-  recovered: { tone: 'ok', label: '文字起こしし直し' }
+  recovered: { tone: 'ok', label: '文字起こしし直し' },
+  translated: { tone: 'ok', label: '日本語に訳した' }
 }
 
 function pad(n: number): string {

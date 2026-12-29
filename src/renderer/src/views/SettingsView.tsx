@@ -260,6 +260,7 @@ export function SettingsView() {
         voiceEditEnabled: config.voiceEditEnabled,
         formatOnSilence: config.formatOnSilence,
         silentFormatPrompt: normalizeSilentFormatPrompt(config.silentFormatPrompt),
+        translateEnglish: config.translateEnglish,
         voiceFix: config.voiceFix,
         fixHotkey: fixKey,
         clipboardRefs: config.clipboardRefs,

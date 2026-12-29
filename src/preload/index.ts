@@ -74,6 +74,8 @@ const api: KotodamaApi = {
   retranscribeHistory: (id) =>
     ipcRenderer.invoke(IPC.historyRetranscribe, id) as Promise<RetranscribeResult>,
   openHistory: () => ipcRenderer.send(IPC.historyOpen),
+  getTranslation: () => ipcRenderer.invoke(IPC.translationGet) as Promise<string>,
+  onTranslation: (cb) => listen<string>(IPC.translationChanged, (text) => cb(text)),
   getLoginItem: () => ipcRenderer.invoke(IPC.loginItemGet) as Promise<LoginItemState>,
   getRecentApps: () => ipcRenderer.invoke(IPC.recentApps) as Promise<RecentApp[]>,
   getAgentStatus: () => ipcRenderer.invoke(IPC.agentStatus) as Promise<AgentBridgeStatus>,

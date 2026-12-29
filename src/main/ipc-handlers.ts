@@ -24,7 +24,13 @@ import { clearLearning, dismissLearned, forgetLearnedCovered, learningSummary } 
 import { inspectProjectFolder } from './project-terms'
 import { clearHistory, configureHistory, deleteHistory, historyPayload } from './history'
 import { copyHistoryEntry, retranscribeHistoryEntry } from './history-actions'
-import { closeSettingsWindow, openHistoryWindow, openSettingsWindow, resendOverlayNotice } from './windows'
+import {
+  closeSettingsWindow,
+  currentTranslationText,
+  openHistoryWindow,
+  openSettingsWindow,
+  resendOverlayNotice
+} from './windows'
 import {
   ensureMicrophoneAccess,
   getMacPermissionStatus,
@@ -171,6 +177,10 @@ export function registerIpcHandlers(): void {
       ? retranscribeHistoryEntry(id, 'window')
       : { ok: false, error: '履歴の指定が正しくありません' }
   )
+
+  // --- 選択した英語の訳文のウィンドウ ---
+
+  ipcMain.handle(IPC.translationGet, () => currentTranslationText())
 
   // --- 使うほど言葉を覚える（感動 E）。候補は保存済みの辞書で絞る（画面の書きかけの辞書では、画面側でもう一度絞る） ---
 

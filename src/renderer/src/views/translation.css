@@ -1,0 +1,26 @@
+/* 訳文のウィンドウ: 上に訳文（ここだけスクロール）、下にクリップボードの案内 */
+.translation-view {
+  height: 100vh;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  background: var(--window);
+  color: var(--text);
+}
+
+.translation-text {
+  overflow-y: auto;
+  padding: 16px 20px;
+  font-size: 14px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.translation-footer {
+  padding: 8px 20px;
+  border-top: 1px solid var(--line);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}

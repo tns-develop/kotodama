@@ -7,9 +7,10 @@ import type { RecordingMode } from './ipc'
  * 1 回の録音の結果。
  * pasted = 貼った / copied = 貼れなかったのでクリップボードに入れた（アクセシビリティの許可がないなど）/
  * partial = 途中まで（文字起こしが最後まで返らなかった・一部の区切りを聞き取れなかった）/
+ * translated = 選択した英語を日本語に訳した（貼らずにウィンドウとクリップボードに出した）/
  * failed = 文が残らなかった（音声があれば文字起こしし直せる）/ recovered = 残した音声から文字起こしし直した
  */
-export type HistoryOutcome = 'pasted' | 'copied' | 'partial' | 'failed' | 'recovered'
+export type HistoryOutcome = 'pasted' | 'copied' | 'partial' | 'failed' | 'recovered' | 'translated'
 
 export interface HistoryEntry {
   id: string

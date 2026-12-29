@@ -53,7 +53,7 @@ export function loadConfig(): AppConfig {
     if (typeof merged.pasteLastHotkey !== 'string') merged.pasteLastHotkey = ''
     if (typeof merged.fixHotkey !== 'string') merged.fixHotkey = ''
     if (typeof merged.voiceFix !== 'boolean') merged.voiceFix = defaults.voiceFix
-    for (const key of ['launchAtLogin', 'restoreClipboard', 'quickShortSegments', 'agentBridge', 'agentSpeak', 'formatOnSilence'] as const) {
+    for (const key of ['launchAtLogin', 'restoreClipboard', 'quickShortSegments', 'agentBridge', 'agentSpeak', 'formatOnSilence', 'translateEnglish'] as const) {
       if (typeof merged[key] !== 'boolean') merged[key] = defaults[key]
     }
     merged.silentFormatPrompt = normalizeSilentFormatPrompt(merged.silentFormatPrompt)

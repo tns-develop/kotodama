@@ -1,5 +1,5 @@
 /**
- * ウィンドウ管理モジュール。worker / settings / history / overlay の生成・表示・IPC送信を担う。
+ * ウィンドウ管理モジュール。worker / settings / history / translation / overlay の生成・表示・IPC送信を担う。
  */
 import { join } from 'node:path'
 import { BrowserWindow, screen } from 'electron'
@@ -12,6 +12,9 @@ let settingsWindow: BrowserWindow | null = null
 let overlayWindow: BrowserWindow | null = null
 let historyWindow: BrowserWindow | null = null
 let longRecordingDialogWindow: BrowserWindow | null = null
+let translationWindow: BrowserWindow | null = null
+/** 訳文のウィンドウに出している文 */
+let translationText = ''
 /** 録音の外でピルに出している知らせ。ピルの画面を作り直したら送り直す */
 let currentNotice: OverlayNotice | null = null
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
@@ -104,6 +107,50 @@ export function openHistoryWindow(): void {
 
 export function closeHistoryWindow(): void {
   historyWindow?.close()
+}
+
+export function currentTranslationText(): string {
+  return translationText
+}
+
+/**
+ * 選択した英語の訳文を出す。元のアプリの選択とフォーカスを残すため、アクティブにせずに出す
+ * （そのまま貼り付けのキーで、選択範囲を訳文に置き換えられる）。すでに開いていれば、その場所で中身だけ替える
+ */
+export function showTranslationWindow(text: string): void {
+  translationText = text
+  if (translationWindow && !translationWindow.isDestroyed()) {
+    translationWindow.webContents.send(IPC.translationChanged, text)
+    if (translationWindow.isMinimized()) translationWindow.restore()
+    translationWindow.showInactive()
+    return
+  }
+  const win = new BrowserWindow({
+    width: 520,
+    height: 360,
+    show: false,
+    resizable: true,
+    minWidth: 320,
+    minHeight: 180,
+    alwaysOnTop: true,
+    title: '日本語訳',
+    webPreferences: {
+      preload: preloadPath(),
+      sandbox: false,
+      contextIsolation: true
+    }
+  })
+  translationWindow = win
+  // フルスクリーンのブラウザなどで読んでいるときも、その上に出す
+  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+  win.setMenu(null)
+  win.on('closed', () => {
+    translationWindow = null
+    translationText = ''
+  })
+  placeNearCursor(win)
+  win.once('ready-to-show', () => win.showInactive())
+  loadRenderer(win, 'translation')
 }
 
 function ensureOverlayWindow(): BrowserWindow {

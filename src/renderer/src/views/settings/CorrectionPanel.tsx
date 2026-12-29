@@ -152,6 +152,13 @@ export function CorrectionPanel({ config, update }: ConfigPanelProps) {
           disabled={noFormatTarget}
           onChange={(v) => update('formatOnSilence', v)}
         />
+        <SwitchRow
+          label="選択した文が英語なら、日本語に訳す"
+          description="整える代わりに日本語に訳し、訳文を小さなウィンドウに出します。元の文は書き換えません。訳文はクリップボードにも入るので、選択したまま貼り付けると置き換わります。英語の文も整えたいときは OFF にします。"
+          checked={config.translateEnglish}
+          disabled={!config.voiceEditEnabled || !config.formatOnSilence}
+          onChange={(v) => update('translateEnglish', v)}
+        />
         <SilentFormatPromptRow
           config={config}
           update={update}

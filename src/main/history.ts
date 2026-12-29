@@ -26,7 +26,7 @@ export const RECOVERY_AUDIO_MAX = 3
 /** 音声を残す期間 */
 export const RECOVERY_AUDIO_KEEP_MS = 3 * 24 * 60 * 60 * 1000
 
-const OUTCOMES: ReadonlySet<string> = new Set<HistoryOutcome>(['pasted', 'copied', 'partial', 'failed', 'recovered'])
+const OUTCOMES: ReadonlySet<string> = new Set<HistoryOutcome>(['pasted', 'copied', 'partial', 'failed', 'recovered', 'translated'])
 
 export interface NewHistoryEntry {
   at: number
