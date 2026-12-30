@@ -4,6 +4,7 @@
 import { join } from 'node:path'
 import { BrowserWindow, screen } from 'electron'
 import { IPC, OverlayNotice, ToggleRecordingPayload } from '@shared/ipc'
+import { setClickListener } from './global-keys'
 
 const RENDERER_DEV_URL = process.env['ELECTRON_RENDERER_URL']
 
@@ -109,13 +110,17 @@ export function closeHistoryWindow(): void {
   historyWindow?.close()
 }
 
+/** 訳文のウィンドウの端をつかんでサイズを変えるとき、この幅までは外を押しても閉じない */
+const TRANSLATION_EDGE_PX = 6
+
 export function currentTranslationText(): string {
   return translationText
 }
 
 /**
  * 選択した英語の訳文を出す。元のアプリの選択とフォーカスを残すため、アクティブにせずに出す
- * （そのまま貼り付けのキーで、選択範囲を訳文に置き換えられる）。すでに開いていれば、その場所で中身だけ替える
+ * （そのまま貼り付けのキーで、選択範囲を訳文に置き換えられる）。すでに開いていれば、その場所で中身だけ替える。
+ * ウィンドウの外を押したら閉じる。アクティブではないので blur は来ない。画面全体のクリックを、出している間だけ見張る
  */
 export function showTranslationWindow(text: string): void {
   translationText = text
@@ -145,12 +150,28 @@ export function showTranslationWindow(text: string): void {
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
   win.setMenu(null)
   win.on('closed', () => {
+    setClickListener(null)
     translationWindow = null
     translationText = ''
   })
   placeNearCursor(win)
-  win.once('ready-to-show', () => win.showInactive())
+  win.once('ready-to-show', () => {
+    win.showInactive()
+    setClickListener(() => closeTranslationIfOutside(win))
+  })
   loadRenderer(win, 'translation')
+}
+
+function closeTranslationIfOutside(win: BrowserWindow): void {
+  if (win.isDestroyed()) return
+  const { x, y } = screen.getCursorScreenPoint()
+  const b = win.getBounds()
+  const inside =
+    x >= b.x - TRANSLATION_EDGE_PX &&
+    x < b.x + b.width + TRANSLATION_EDGE_PX &&
+    y >= b.y - TRANSLATION_EDGE_PX &&
+    y < b.y + b.height + TRANSLATION_EDGE_PX
+  if (!inside) win.close()
 }
 
 function ensureOverlayWindow(): BrowserWindow {

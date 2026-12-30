@@ -11,11 +11,12 @@
  * - 止めるときに Shift を押していたかを知らせる（止めて送信。補強 8）
  * - 長押し録音（補強 10。macOS だけ）: 決めたキー（右の Option か右の Command）を押したら press、
  *   0.3 秒押し続けたら confirm、それより前に離した・ほかのキーを押したら cancel、確定後に離したら release を呼ぶ
+ * - マウスのボタンが押されたことだけを知らせる（訳文のウィンドウの外を押したら閉じる）
  *
  * Electron の globalShortcut は単独修飾キーを登録できないため、ネイティブの
  * グローバルキーフック(uiohook-napi)で代替する。macOS ではアクセシビリティ権限が必要。
  * ネイティブモジュールのロード/起動失敗でアプリ全体を巻き込まないよう、全て try/catch でガードする。
- * フックは、Control の操作か、キーの知らせのどちらかが要る間だけ動かす。
+ * フックは、上のどれかが要る間だけ動かす。
  */
 
 import { systemPreferences } from 'electron'
@@ -94,6 +95,7 @@ let holdTimer: ReturnType<typeof setTimeout> | null = null
 let singleTap: SingleTapHandler | null = null
 let singleTapTimer: ReturnType<typeof setTimeout> | null = null
 let activityListener: ((activity: InputActivity) => void) | null = null
+let clickListener: (() => void) | null = null
 
 // macOS: Control を押している間にほかのキーが押されたか（Control+C などは 1 回押しに数えない）
 let ctrlHeld = false
@@ -286,6 +288,7 @@ function onKeyup(e: HookKeyEvent): void {
 
 function onMousedown(): void {
   activityListener?.({ kind: 'mouse' })
+  clickListener?.()
 }
 
 function removeHookListeners(h: Uiohook): void {
@@ -361,7 +364,7 @@ function stopHook(): void {
 
 /** 要るものがあればフックを動かし、なければ止める */
 function syncHook(): void {
-  if (trigger || activityListener || holdHandler) startHook()
+  if (trigger || activityListener || clickListener || holdHandler) startHook()
   else stopHook()
 }
 
@@ -420,6 +423,12 @@ export function setActivityListener(listener: ((activity: InputActivity) => void
   syncHook()
 }
 
+/** マウスのボタンが押された知らせを受ける（null でやめる）。どこで押したかは渡さない。要ればフックを動かす */
+export function setClickListener(listener: (() => void) | null): void {
+  clickListener = listener
+  syncHook()
+}
+
 /** キーの知らせを受けられる状態か（フックが動いていて、知らせを受ける相手がいる） */
 export function isActivityWatching(): boolean {
   return running && activityListener !== null
@@ -436,6 +445,7 @@ export function stopKeyHook(): void {
   trigger = null
   singleTap = null
   activityListener = null
+  clickListener = null
   stopHook()
   holdKey = null
   holdHandler = null

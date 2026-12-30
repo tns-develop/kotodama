@@ -703,7 +703,8 @@ Windows の端末で「声で入力したのに、どこにも入らない」こ
 | --- | --- |
 | **英語の判定** | [`translate.ts`](../src/main/translate.ts) の `isEnglishText()`。LLM は使わず、URL とメールアドレスを除いて、日本語の文字が英字の 1 割以下なら英語とみなす。フランス語など英字の言語も訳す |
 | **訳す場合** | 選択した文（`edit`）だけ。直すモードでは今までどおり整える（声で英語にして貼った文を、日本語に戻さないように）。指示を話したときも今までどおり書き換える。設定の指示（`silentFormatPrompt`）を変えていても、英語なら訳す |
-| **見せ方** | 貼らずに、訳文のウィンドウ（`showTranslationWindow()`、[`TranslationView.tsx`](../src/renderer/src/views/TranslationView.tsx)）に出し、クリップボードに入れる。Web ページや PDF には貼れず、チャットやターミナルでは入力欄に訳文が入ってしまうため。ウィンドウはアクティブにしないので、選択したまま ⌘V で置き換えられる。閉じるまで手前に残り、次の訳文は同じウィンドウに出る |
+| **見せ方** | 貼らずに、訳文のウィンドウ（`showTranslationWindow()`、[`TranslationView.tsx`](../src/renderer/src/views/TranslationView.tsx)）に出し、クリップボードに入れる。Web ページや PDF には貼れず、チャットやターミナルでは入力欄に訳文が入ってしまうため。ウィンドウはアクティブにしないので、選択したまま ⌘V で置き換えられる。次の訳文は同じウィンドウに出る |
+| **閉じ方** | ウィンドウの外でマウスのボタンを押したら閉じる（2026-12-29 追加）。アクティブではなく `blur` が来ないので、[`global-keys.ts`](../src/main/global-keys.ts) の `setClickListener()` で画面全体のクリックを、出している間だけ見張る。中のクリック・文字の選択・端をつかんだサイズ変更（外側 6px まで）・スクロールでは閉じない |
 | **出さない場合** | LLM の失敗、訳に日本語が 1 文字もない（コードやパスだけ。「訳すところはありませんでした」と知らせる）、Esc、整形と同じ置き忘れ・マイクの不調 |
 | **設定** | `AppConfig.translateEnglish`（既定 `true`）。`formatOnSilence` が OFF なら働かない |
 | **履歴** | `outcome: 'translated'`。`raw` に原文、`text` に訳文 |
